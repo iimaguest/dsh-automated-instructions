@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Automated instructions",
+    "description": "Restore instructions after summaries, add live loop/tool rules, and choose from optional packs. Configure profile defaults here or adjust one session below the composer. Model-backed checks use additional requests.",
+    "detail": "docs/START.md"
+  }
+}

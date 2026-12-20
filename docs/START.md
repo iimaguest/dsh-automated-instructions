@@ -1,0 +1,61 @@
+# Automated instructions · 0.4.0
+
+Open **Configure** under the plugin component. Choose a pack, preview its instruction, then **Add to draft**. Scroll to **Default rules**, adjust the cadence if needed and **Save**. These are profile defaults. The composer dock and `/automated` commands affect just the open conversation. A session override wins until `/automated reset`.
+
+Only the built-in compaction reminder starts enabled. It restores bounded user text, not the contents of attachments. The optional correlator compares summaries against user messages and recent tool results. Enable it only if a forked reviewer may process that material.
+
+## Choose a small set
+
+| Pack | When it asks for attention |
+| --- | --- |
+| Memory Guardian | After summarization, check for lost decisions |
+| Stay on Track | Every 12 steps, review scope |
+| Finish What You Started | Every 19 steps, check deliverables |
+| Code Quality | Supported file-tool results, at most every 10 steps |
+| Independent Reviewer | Every 24 steps, send user and recent tool excerpts to a separate model request; costly |
+| Anti-Loop | Every 12 tool calls, check for repeated failures |
+| Token Saver | On crossing 64,000 reported prompt tokens |
+| Long-Running Research | Every 17 steps, check evidence |
+| Project Manager | Goal changes |
+| Autonomous Developer | Every 15 steps, verify an increment |
+| Strict Execution | Plan mode changes |
+| Final Auditor | Run manually from the dock before handoff |
+| Alignment Check | Manual verdict and one paragraph of guidance using the short conversation |
+| Pre-Compaction Prep | Rising-edge reminder at 90% of DSH’s compaction threshold |
+| Post-Compaction Drift Check | Warm-cache pre-compaction prefix check 10 steps after compaction; costly |
+| Proactive Compaction | Detached check after a clean stop turn (≥60% threshold, ≥4 steps) triggering idle compaction; costly |
+| Explain Tool Steps | After 5 consecutive silent tool steps, remind the model to narrate progress alongside its next tool call |
+| Safety Guardrails | 5 zero-model tool-seam rules: `deny` `git push --force`, `ask` before `rm -rf` / `sudo ` / `git reset --hard`, and `block` private keys in tool output |
+| Verified Delivery Loop | 3 coordinated rules: immediate `tool-post` failure diagnosis, batched edit verification, and a `turn-stopping` read-only `fork` verifier (`tools: readonly`) before closing multi-step turns; costly |
+| Long-Session Autopilot | 4 coordinated lifecycle rules: 85% `pre-compaction` prep, proactive idle `compact` at clean stops, warm-cache `post-compaction` drift check, and `max-tokens` continuation; costly |
+| Silent Audit Trail | 3 `observe`-only rules logging tool errors, compaction fidelity, and pre-close turn compliance off-surface with zero context cost; costly |
+
+Each pack installs one or more editable rules. Applying twice does not overwrite your edits. Removing a pack keeps modified rules; remove those individually. Prompt-based packs are advisory, while `tool-pre` (`deny`/`ask`) and `tool-post` (`block`) packs act as synchronous fail-open gates in DSH's tool waterfalls. Usage triggers need provider reporting.
+
+## Conversation views
+
+Add **Alignment Check** to the draft and save, then use **Run now** or `/automated run pack-alignment-check`. The rule queues a Guide for the next main step; when idle, send a prompt to consume it. It requests ON TRACK, OFF TRACK or UNCLEAR plus one paragraph. No separate review call is made.
+
+Use one placeholder in a template or reviewer prompt. Each reads all retained original entries in session order, including compacted history (use the `active*` variants to read only the current uncompacted surface). Oversized placeholder values are bounded to DSH's inline tool-result budget (12,500 tokens by default) and spilled via `spillStore` when available, though replaying long histories still uses substantial context. Views exclude injected reminders, summaries, private reasoning, raw argument lists and tool results. Attachments are represented by type.
+
+- `{{shortConversation}}`: user text and final assistant text with finish reason `stop`.
+- `{{conversationWithTools}}`: also tool names and, for Bash or PowerShell, a short description when supplied.
+- `{{conversationWithProgress}}`: also visible assistant updates accompanying tool calls.
+
+## Cost and frequency
+
+**Extra input is not a cache reset.** Template rules use no reviewer call. Guide and Steer queue a next-step message. Keep in context contributes to DSH’s runtime snapshot: changed snapshots append after existing messages, and identical snapshots are not repeated. A note can extend a running turn even without waking an idle agent.
+
+**Tool availability is not a cache flush.** DSH records tool changes and projects them according to the route. In-history routes can keep removed declarations and append updates. Addition-only routes defer normal additions but rebuild on removals or the first addition to an empty set. Routes without update support receive the active set. Changing an existing schema can restart the declaration series. Actual reuse depends on the serialized request and provider, not on the switch alone.
+
+**Potentially costly:** compaction and pruning replace history, limiting prefix reuse from the first changed token. Rules observing those events do not cause the rewrite. Prefix reviews reuse the previous request’s messages plus a question. Both prefix and detached reviews offer only `no_action(reason)` and `intervene(text)`, not the main tools or tool history. This may reduce cache reuse for the review. Reviewers default to `no_action(reason)` and leave the session untouched (the reason is logged only); `intervene(text)` or a clean plain-text `stop` reply is forwarded to the main conversation, and returning a result does not start another call. Fork and spawn are separate agent modes and can involve multiple calls. Additional calls consume usage even if the reviewer chooses `no_action` (or `NONE` for subagents).
+
+Steer may wake an idle agent. The shipped limit is three idle wake requests per session; **zero means unlimited**. Only `Long-Session Autopilot`'s `max-tokens` rule requests an idle wake (bounded by `maxAutoTurns`); `Verified Delivery Loop` steers inside `agent/turn-stopping` before the turn closes, continuing the same turn without spending an idle wake.
+
+**Observe & in-seam tool rules:** `observe` keeps notes in rule status and writes them to `~/.dsh/logs/automated-instructions.log` without writing to model context, the prompt prefix, or the session log. `tool-pre` (`deny`/`ask`) and `tool-post` (`guide` via `additionalContexts`, `block`) run synchronously in DSH's tool waterfalls, fail open on errors, and keep all prompt additions append-only at the tail. `prepare.tools` on `spawn`/`fork` applies scoped `tools.restrict()` + `tools.guard()`, which DSH carries through `toolHistory` so forked children preserve the parent's prefix KV cache.
+
+Cooldowns apply before paid checks, including silent checks. While waiting, the latest occurrence replaces earlier ones. Reminders ready together are merged. Start with one pack; avoid stacking similar review cadences.
+
+## Model and headless controls
+
+Ask the agent to list packs or use `automated_settings` with `packs`, `apply_pack` or `remove_pack` and the pack id. Inside a live session, rule writes default to `scope: "session"` (this conversation only); pass `scope: "profile"` to update profile defaults. Only the operator can enable interactive `ask` prompts or switch `automated_settings` off. Headless users can generate an isolated overlay with `node headless.mjs --list` and the commands in the README. Do not insert the same plugin twice.

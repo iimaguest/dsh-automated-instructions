@@ -1,0 +1,70 @@
+{
+  "name": "dsh-automated-instructions",
+  "version": "0.4.0",
+  "description": "Deterministic triggers that prepare text and steer it into a DSH session: compaction reminders, step and turn cadences, tool and file events, and model-backed checks. Host-only core plus an optional composer dock that shows each session's rules live and records every change as a readable command in the session log.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "private": true,
+  "author": "iimaguest",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "cordis",
+    "automation",
+    "compaction",
+    "guardrails"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iimaguest/dsh-automated-instructions.git"
+  },
+  "bugs": {
+    "url": "https://github.com/iimaguest/dsh-automated-instructions/issues"
+  },
+  "homepage": "https://github.com/iimaguest/dsh-automated-instructions#readme",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "headless.mjs",
+    "sync-packs.mjs",
+    "client.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs/*.md",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.3.0",
+    "dsh": "^0.3.0-rc.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node sync-packs.mjs --check && node --test test/*.test.mjs",
+    "test:runtime": "node test/runtime-smoke.mjs"
+  }
+}

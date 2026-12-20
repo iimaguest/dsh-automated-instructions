@@ -1,0 +1,376 @@
+// Run from the checkout with the DSH shell environment. No profile edits,
+// network provider, browser, child AI or credentials are required.
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, basename } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { zstdDecompressSync } from 'node:zlib'
+import { createRequire } from 'node:module'
+import assert from 'node:assert/strict'
+
+const { DSH_INSTALL_DIR: install, DSH_NODE_EXECUTABLE: exe } = process.env
+assert.ok(install && exe, 'Run from a DSH shell with an installation anchor')
+const root = realpathSync(tmpdir())
+const tmp = mkdtempSync(join(root, 'dsh-automated-contract-'))
+const env = { PATH: process.env.PATH, HOME: process.env.HOME, DSH_HOME:tmp, DSH_INSTALL_DIR:install,
+  DSH_NODE_EXECUTABLE:exe, ELECTRON_RUN_AS_NODE:'1' }
+const opts = { env, cwd:tmp, encoding:'utf8', timeout:30000, stdio:'pipe' }
+try {
+  const check = `
+    const assert = require('node:assert/strict')
+    const load = require('node:module').createRequire(process.env.DSH_INSTALL_DIR+'/package.json')
+    const llm = load('@deepseek-ai/dsh-llm')
+    const session = load('@deepseek-ai/dsh-session')
+    const a = { name:'a' }, b = { name:'b' }
+    const addition = llm.createDeveloperMessage({ content:[{type:'tool-addition',toolName:'b'}] })
+    const removal = llm.createDeveloperMessage({ content:[{type:'tool-removal',toolName:'a'}] })
+    function project(mode, tools, message, additions, active) {
+      return llm.projectToolUpdates([message], active, mode, { tools, updates:[{messageId:message.id, additions}] })
+    }
+    for (const mode of ['addition-only','in-history']) {
+      const p = project(mode,[a],addition,[b],[a,b])
+      assert.equal(p.tools[1].deferLoading,true)
+      assert.equal(p.messages[0].id,addition.id)
+    }
+    assert.deepEqual(project('in-history',[a,b],removal,[],[b]).tools,[a,b])
+    assert.deepEqual(project('addition-only',[a,b],removal,[],[b]).tools,[b])
+    assert.deepEqual(project('addition-only',[],addition,[b],[b]).messages,[])
+    assert.deepEqual(project(undefined,[a],addition,[b],[a,b]).messages,[])
+    const message = llm.createToolResultMessage({callId:'rc1',content:[{type:'text',text:'sample'}]})
+    const event = {type:'tool/result',seq:1,data:{message,meta:{path:'/project/src/test.js'}}}
+    session.validateSessionEventData(event,'fixture')
+    assert.equal(session.deriveEventMessage(event).toolCallId,'rc1')
+    console.log('PASS: installed projection modes and tool-result factory')`
+  console.log(execFileSync(exe,['-e',check],opts).trim())
+  const here = dirname(fileURLToPath(import.meta.url))
+  const overlay = JSON.parse(execFileSync(process.execPath,[join(here,'../headless.mjs'),'code-quality'],opts))
+  const config = overlay[0].insert[0].config
+  config.rules.push(
+    {id:'history',trigger:{kind:'steps',every:2},action:'guide',prepare:{kind:'template',template:'history-marker {{conversationWithTools}}'}},
+    {id:'snapshot',trigger:{kind:'tool',name:'write'},action:'stand',prepare:{kind:'template',template:'standing-marker'}},
+    {id:'prefix',trigger:{kind:'tool',name:'write'},action:'guide',prepare:{kind:'prefix',prompt:'prefix-marker'}},
+    {id:'pressure',trigger:{kind:'prompt',over:64000},action:'guide',prepare:{kind:'template',template:'pressure-marker'}},
+    {id:'proactive',enabled:false,trigger:{kind:'turn-stop',minPercent:60,minSteps:4},action:'compact',prepare:{kind:'template',template:'compact-marker'}},
+  )
+  // A local stream waterfall returns synthetic chunks even for auxiliary calls.
+  // It validates the host request before transport, not a provider's cache hit.
+  const fixture = join(tmp,'fixture.mjs')
+  writeFileSync(fixture, `
+    import {appendFileSync} from 'node:fs'
+    import {createRequire} from 'node:module'
+    import {pathToFileURL} from 'node:url'
+    const load = createRequire(${JSON.stringify(join(install,'package.json'))})
+    const {isAgentLoopRequest} = await import(pathToFileURL(load.resolve('@deepseek-ai/dsh-llm')).href)
+    export const inject = ['agents','llm']
+    export function apply(ctx) {
+      let turn = 0
+      ctx.on('llm/stream', (options) => (async function* () {
+        const text = options.messages.at(-1).content[0]?.text
+        const review = text?.startsWith('prefix-marker') === true
+        const first = !review && !options.purpose && ++turn === 1
+        appendFileSync(${JSON.stringify(join(tmp,'requests.jsonl'))},JSON.stringify({review, main:isAgentLoopRequest(options), purpose:options.purpose, messages:options.messages, tools:options.tools?.map(t=>t.name), history:!!options.toolHistory})+'\\n')
+        if (turn > 3) throw Error('Unexpected self-trigger loop')
+        const block = first ? {type:'tool-call',id:'fixture-write',name:'write',arguments:JSON.stringify({file_path:'fixture.txt',content:'local test'})}
+          : review ? {type:'tool-call',id:'review-answer',name:'intervene',arguments:JSON.stringify({text:'prefix-response'})}
+          : {type:'text',text:'fixture-finished'}
+        yield {type:'block-start',index:0,blockType:block.type}
+        yield first || review ? {type:'tool-call-delta',index:0,id:block.id,name:block.name,argumentsDelta:block.arguments} : {type:'text-delta',index:0,text:block.text}
+        yield {type:'block-end',index:0,block}
+        yield {type:'usage',usage:{inputTokens:10,cacheReadTokens:64000,cacheWriteTokens:1,outputTokens:5,totalTokens:64016}}
+        yield {type:'finish',reason:{kind:first || review?'tool-calls':'stop'}}
+      })())
+    }`)
+  overlay[0].insert.push({id:'local-automation-stream',name:fixture,config:{}})
+  const patch=join(tmp,'overlay.yml')
+  writeFileSync(patch,JSON.stringify(overlay))
+  const output=execFileSync(exe,[join(install,'lib/bin.js'),'headless','--patch',patch,'--json','local fixture'],opts)
+  const {readFileSync}=await import('node:fs')
+  const requests = readFileSync(join(tmp,'requests.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line))
+  if (process.env.TRACE_TEST) for (const r of requests) console.log(r.main,r.purpose??(r.review?'review':'main'),r.messages.map(m=>m.source?.ruleId??m.source?.kind??m.role).join(','))
+  const main = requests.filter(r=>r.main)
+  const reviews = requests.filter(r=>r.review)
+  assert.match(output,/fixture-finished/)
+  assert.equal(readFileSync(join(tmp,'fixture.txt'),'utf8'),'local test')
+  assert.equal(main.length,3,'one extra step to consume a guide queued at the second step boundary')
+  const history=main[2].messages.find(m=>m.source?.ruleId==='history').content[0].text
+  assert.match(history,/User: "local fixture"\nTool: "write"\nAssistant: "fixture-finished"/)
+  assert.doesNotMatch(history,/fixture.txt|local test|pressure-marker/)
+  assert.equal(reviews.length,1,'one prefix review')
+  assert.deepEqual(reviews[0].messages.slice(0,-1),main[0].messages)
+  assert.deepEqual(reviews[0].tools,['no_action','intervene'])
+  assert.equal(reviews[0].history,false)
+  assert.ok(main.every(r=>r.tools.includes('write') && !r.tools.includes('no_action') && !r.tools.includes('intervene')))
+  assert.deepEqual(main[1].messages.slice(0,main[0].messages.length),main[0].messages)
+  const additions=main[1].messages.slice(main[0].messages.length)
+  const body = msg => msg.content.map(c=>c.text??'').join(' ')
+  assert.ok(additions.some(m=>m.source?.kind==='runtime-context' && body(m).includes('standing-marker')))
+  for (const marker of ['pressure-marker','prefix-response','Review the accumulated diff']) {
+    assert.equal(additions.filter(m=>m.source?.kind==='automated-instruction' && body(m).includes(marker)).length,1,marker)
+  }
+  console.log('PASS: real headless loop, write result, prompt pressure, appended context, prefix review, stop-only history')
+
+  // Second headless pass: verify Tier 2 features (observe, turn-stopping,
+  // tool-pre deny, tool-post additionalContexts, fork readonly tools) and
+  // byte-for-byte Prefix KV Cache preservation on the live DSH runtime.
+  const tmp2 = mkdtempSync(join(root, 'dsh-automated-tier2-'))
+  try {
+    const env2 = { ...env, DSH_HOME: tmp2 }
+    const opts2 = { ...opts, env: env2, cwd: tmp2 }
+    const tier2Rules = [
+      { id: 'obs-step', name: 'Observe step', enabled: true, trigger: { kind: 'steps', every: 1 }, action: 'observe', prepare: { kind: 'template', template: 'obs-step-{{step}}' }, coalesce: { everySteps: 1 } },
+      { id: 'deny-forbidden', name: 'Deny forbidden', enabled: true, trigger: { kind: 'tool-pre', name: 'write', match: 'forbidden' }, action: 'deny', prepare: { kind: 'template', template: 'denied-forbidden-marker' }, coalesce: { everySteps: 1 } },
+      { id: 'post-write', name: 'Post write', enabled: true, trigger: { kind: 'tool-post', name: 'write', match: 'allowed.txt' }, action: 'guide', prepare: { kind: 'template', template: 'post-write-marker {{toolName}}' }, coalesce: { everySteps: 1 } },
+      { id: 'stop-gate', name: 'Turn stopping gate', enabled: true, trigger: { kind: 'turn-stopping', maxPerTurn: 1, minSteps: 1 }, action: 'steer', prepare: { kind: 'template', template: 'turn-stopping-marker' }, coalesce: { everySteps: 1 } },
+      { id: 'ro-fork', name: 'Readonly fork', enabled: true, trigger: { kind: 'turns', every: 1 }, action: 'observe', prepare: { kind: 'fork', name: 'ro-check', tools: 'readonly', prompt: 'fork-readonly-marker verify' }, coalesce: { everySteps: 1 } },
+    ]
+    const fixture2 = join(tmp2, 'fixture2.mjs')
+    writeFileSync(fixture2, `
+      import { appendFileSync } from 'node:fs'
+      import { createRequire } from 'node:module'
+      import { pathToFileURL } from 'node:url'
+      const load = createRequire(${JSON.stringify(join(install, 'package.json'))})
+      const { isAgentLoopRequest } = await import(pathToFileURL(load.resolve('@deepseek-ai/dsh-llm')).href)
+      export const inject = ['agents', 'llm']
+      export function apply(ctx) {
+        let mainStep = 0
+        ctx.on('llm/stream', (options) => (async function* () {
+          const isFork = options.messages.some(m => (m.content?.map?.(c => c.text ?? '').join(' ') ?? '').includes('fork-readonly-marker'))
+          const isMain = isAgentLoopRequest(options) && !isFork
+          appendFileSync(${JSON.stringify(join(tmp2, 'requests2.jsonl'))}, JSON.stringify({
+            isMain, isFork,
+            system: options.system,
+            tools: options.tools?.map(t => t.name),
+            toolHistoryTools: options.toolHistory?.tools?.map(t => t.name),
+            messages: options.messages,
+          }) + '\\n')
+          let block
+          if (isFork) {
+            block = { type: 'tool-call', id: 'f1', name: 'structured_output', arguments: JSON.stringify({ text: 'TEXT: fork-ok' }) }
+          } else if (isMain) {
+            mainStep += 1
+            if (mainStep === 1) block = { type: 'tool-call', id: 't1', name: 'write', arguments: JSON.stringify({ file_path: 'forbidden.txt', content: 'no' }) }
+            else if (mainStep === 2) block = { type: 'tool-call', id: 't2', name: 'write', arguments: JSON.stringify({ file_path: 'allowed.txt', content: 'yes' }) }
+            else if (mainStep === 3) block = { type: 'text', text: 'first-stop' }
+            else block = { type: 'text', text: 'final-done' }
+          } else {
+            block = { type: 'text', text: 'aux' }
+          }
+          yield { type: 'block-start', index: 0, blockType: block.type }
+          yield block.type === 'tool-call'
+            ? { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments }
+            : { type: 'text-delta', index: 0, text: block.text }
+          yield { type: 'block-end', index: 0, block }
+          yield { type: 'usage', usage: { inputTokens: 100, cacheReadTokens: 500, cacheWriteTokens: 10, outputTokens: 20, totalTokens: 630 } }
+          yield { type: 'finish', reason: { kind: block.type === 'tool-call' ? 'tool-calls' : 'stop' } }
+        })())
+      }`)
+    const patch2 = join(tmp2, 'overlay2.yml')
+    writeFileSync(patch2, JSON.stringify([{
+      insert: [
+        { id: 'automated-instructions', name: join(here, '../index.js'), config: { rules: tier2Rules, agentTool: false, logFirings: true } },
+        { id: 'local-tier2-fixture', name: fixture2, config: {} },
+      ],
+    }]))
+    const out2 = execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch2, '--json', 'tier2 fixture'], opts2)
+    const reqs2 = readFileSync(join(tmp2, 'requests2.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    const main2 = reqs2.filter(r => r.isMain)
+    const forks2 = reqs2.filter(r => r.isFork)
+    const { existsSync } = await import('node:fs')
+    const turnStarts = out2.trim().split('\n').map(l => JSON.parse(l)).filter(e => e.type === 'status' && e.phase === 'turn_start')
+
+    assert.equal(turnStarts.length, 1, 'turn-stopping keeps continuation in the same turn')
+    assert.equal(main2.length, 4, '4 steps in 1 turn')
+    assert.equal(existsSync(join(tmp2, 'forbidden.txt')), false, 'tool-pre denied forbidden write')
+    assert.equal(existsSync(join(tmp2, 'allowed.txt')), true, 'allowed write succeeded')
+    for (let i = 1; i < main2.length; i++) {
+      assert.deepEqual(main2[i].system, main2[i - 1].system, 'main system prefix preserved')
+      assert.deepEqual(main2[i].tools, main2[i - 1].tools, 'main tools prefix preserved')
+      assert.deepEqual(main2[i].toolHistoryTools, main2[i - 1].toolHistoryTools, 'main toolHistory baseline preserved')
+      assert.deepEqual(main2[i].messages.slice(0, main2[i - 1].messages.length), main2[i - 1].messages, 'main messages prefix preserved')
+    }
+    for (const r of main2) assert.ok(!JSON.stringify(r.messages).includes('obs-step-'), 'observe never enters model messages')
+    assert.ok(JSON.stringify(main2[1].messages).includes('denied-forbidden-marker'))
+    assert.ok(JSON.stringify(main2[2].messages).includes('post-write-marker write'))
+    assert.ok(JSON.stringify(main2[3].messages).includes('turn-stopping-marker'))
+    assert.equal(forks2.length, 1, 'readonly fork ran after turn 1')
+    assert.equal(forks2[0].tools.includes('write'), false, 'readonly fork excludes write')
+    assert.equal(forks2[0].tools.includes('read'), true, 'readonly fork includes read')
+    assert.deepEqual(forks2[0].toolHistoryTools, main2[0].tools, 'fork preserves parent toolHistory baseline for KV cache')
+    assert.deepEqual(forks2[0].system, main2[0].system, 'fork preserves parent system prompt for KV cache')
+    assert.deepEqual(forks2[0].messages.slice(0, main2[0].messages.length), main2[0].messages, 'fork preserves parent message prefix for KV cache')
+
+    // Verify observe wrote to the firing log without breaking DSH session persistence.
+    const obsLog = readFileSync(join(tmp2, 'logs', 'automated-instructions.log'), 'utf8')
+    assert.match(obsLog, /obs-step-/, 'observe note recorded in firing log')
+    const loadPersist = createRequire(join(install, 'package.json'))
+    const persist = await import(pathToFileURL(loadPersist.resolve('@deepseek-ai/dsh-session-persistence')).href)
+    const ws2 = join(tmp2, 'sessions', readdirSync(join(tmp2, 'sessions'))[0])
+    const s2 = join(ws2, readdirSync(ws2)[0])
+    const lines2 = zstdDecompressSync(readFileSync(join(s2, 'session.v4.jsonl.zstd'))).toString('utf8').trim().split('\n').map(JSON.parse)
+    const validated2 = persist.validateStoredEvents(lines2[0].header ?? lines2[0], lines2.slice(1).map(l => l.event ?? l))
+    assert.ok(validated2.length > 0, 'persisted Tier 2 session log validates cleanly')
+
+    console.log('PASS: Tier 2 live loop (observe, turn-stopping, tool-pre/post, readonly fork) with 100% Prefix KV Cache preservation')
+  } finally {
+    rmSync(tmp2, { recursive: true, force: true })
+  }
+
+  // Third headless pass: verify live automated_settings in flight — control-plane
+  // immunity (apply_pack('safety-guardrails') does not self-block on BEGIN PRIVATE KEY),
+  // session scope default (skips operator-only ask rules, activates block rule live
+  // for ordinary tools), and 100% Prefix KV Cache preservation.
+  const tmp3 = mkdtempSync(join(root, 'dsh-automated-tool-'))
+  try {
+    const env3 = { ...env, DSH_HOME: tmp3 }
+    const opts3 = { ...opts, env: env3, cwd: tmp3 }
+    writeFileSync(join(tmp3, 'secret.pem'), '-----BEGIN PRIVATE KEY-----\nMIIE...\n-----END PRIVATE KEY-----\n')
+    const fixture3 = join(tmp3, 'fixture3.mjs')
+    writeFileSync(fixture3, `
+      import { appendFileSync } from 'node:fs'
+      import { createRequire } from 'node:module'
+      import { pathToFileURL } from 'node:url'
+      const load = createRequire(${JSON.stringify(join(install, 'package.json'))})
+      const { isAgentLoopRequest } = await import(pathToFileURL(load.resolve('@deepseek-ai/dsh-llm')).href)
+      export const inject = ['agents', 'llm']
+      export function apply(ctx) {
+        let mainStep = 0
+        ctx.on('llm/stream', (options) => (async function* () {
+          const isMain = isAgentLoopRequest(options)
+          if (isMain) {
+            appendFileSync(${JSON.stringify(join(tmp3, 'requests3.jsonl'))}, JSON.stringify({
+              system: options.system,
+              tools: options.tools?.map(t => t.name),
+              toolHistoryTools: options.toolHistory?.tools?.map(t => t.name),
+              messages: options.messages,
+            }) + '\\n')
+            mainStep += 1
+          }
+          let block
+          if (isMain && mainStep === 1) {
+            block = { type: 'tool-call', id: 's1', name: 'automated_settings', arguments: JSON.stringify({ action: 'apply_pack', id: 'safety-guardrails' }) }
+          } else if (isMain && mainStep === 2) {
+            block = { type: 'tool-call', id: 's2', name: 'automated_settings', arguments: JSON.stringify({ action: 'list' }) }
+          } else if (isMain && mainStep === 3) {
+            block = { type: 'tool-call', id: 's3', name: 'automated_settings', arguments: JSON.stringify({ action: 'set', key: 'maxAutoTurns', value: 5 }) }
+          } else if (isMain && mainStep === 4) {
+            block = { type: 'tool-call', id: 's4', name: 'read', arguments: JSON.stringify({ file_path: 'secret.pem' }) }
+          } else {
+            block = { type: 'text', text: 'tool-pass-done' }
+          }
+          yield { type: 'block-start', index: 0, blockType: block.type }
+          yield block.type === 'tool-call'
+            ? { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments }
+            : { type: 'text-delta', index: 0, text: block.text }
+          yield { type: 'block-end', index: 0, block }
+          yield { type: 'usage', usage: { inputTokens: 100, cacheReadTokens: 400, cacheWriteTokens: 10, outputTokens: 20, totalTokens: 530 } }
+          yield { type: 'finish', reason: { kind: block.type === 'tool-call' ? 'tool-calls' : 'stop' } }
+        })())
+      }`)
+    const patch3 = join(tmp3, 'overlay3.yml')
+    writeFileSync(patch3, JSON.stringify([{
+      insert: [
+        { id: 'automated-instructions', name: join(here, '../index.js'), config: { rules: [], agentTool: true, logFirings: false } },
+        { id: 'local-tool-fixture', name: fixture3, config: {} },
+      ],
+    }]))
+    execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch3, '--json', 'tool flight fixture'], opts3)
+    const main3 = readFileSync(join(tmp3, 'requests3.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    assert.equal(main3.length, 5, '5 steps: apply_pack, list, readonly profile set, blocked read, final text')
+    // Step 2 sees successful apply_pack result (not self-blocked!) with session scope and skipped ask note.
+    const step2Text = JSON.stringify(main3[1].messages.at(-1))
+    assert.ok(step2Text.includes('apply_pack [session]: wrote rules'), 'apply_pack succeeded in session scope without self-blocking')
+    assert.ok(step2Text.includes('pack-safety-block-private-key'), 'non-ask rules installed')
+    assert.ok(step2Text.includes('Skipped interactive \\"ask\\" rule(s)'), 'operator-only ask rules skipped cleanly')
+    // Step 3 sees successful list result (not self-blocked even though BEGIN PRIVATE KEY is echoed!).
+    const step3Text = JSON.stringify(main3[2].messages.at(-1))
+    assert.ok(step3Text.includes('list [session]: no change'), 'list succeeded without self-blocking')
+    // Step 4 sees clean AUTOMATED_SETTINGS_READONLY guidance when profile write hits headless overlay.
+    const step4Text = JSON.stringify(main3[3].messages.at(-1))
+    assert.ok(step4Text.includes('read-only in this headless/overlay deployment'), 'profile write in headless overlay returns clear session-scope guidance')
+    // Step 5 sees read(secret.pem) BLOCKED by the live session-scoped pack rule.
+    const step5Text = JSON.stringify(main3[4].messages.at(-1))
+    assert.ok(step5Text.includes('Blocked read output containing private key material'), 'session-scoped tool-post block enforced on ordinary tools')
+    // Byte-for-byte Prefix KV Cache preserved across all 5 steps.
+    for (let i = 1; i < main3.length; i++) {
+      assert.deepEqual(main3[i].system, main3[i - 1].system, 'tool-pass system prefix preserved')
+      assert.deepEqual(main3[i].tools, main3[i - 1].tools, 'tool-pass tools prefix preserved')
+      assert.deepEqual(main3[i].toolHistoryTools, main3[i - 1].toolHistoryTools, 'tool-pass toolHistory preserved')
+      assert.deepEqual(main3[i].messages.slice(0, main3[i - 1].messages.length), main3[i - 1].messages, 'tool-pass message prefix preserved')
+    }
+
+    // Also boot a real overlay generated directly by `node headless.mjs safety-guardrails`
+    // and verify adapted ask->deny emits our explicit headless denial reason.
+    const genOverlay = JSON.parse(execFileSync(process.execPath, [join(here, '../headless.mjs'), 'safety-guardrails'], { encoding: 'utf8' }))
+    const fixture4 = join(tmp3, 'fixture4.mjs')
+    writeFileSync(fixture4, `
+      import { createRequire } from 'node:module'
+      import { pathToFileURL } from 'node:url'
+      const load = createRequire(${JSON.stringify(join(install, 'package.json'))})
+      const { isAgentLoopRequest } = await import(pathToFileURL(load.resolve('@deepseek-ai/dsh-llm')).href)
+      export const inject = ['agents', 'llm']
+      export function apply(ctx) {
+        let s = 0
+        ctx.on('llm/stream', (options) => (async function* () {
+          const isMain = isAgentLoopRequest(options)
+          if (isMain) s += 1
+          const block = (isMain && s === 1)
+            ? { type: 'tool-call', id: 'h1', name: 'bash', arguments: JSON.stringify({ command: 'rm -rf /tmp/never-runs' }) }
+            : { type: 'text', text: 'headless-gen-ok' }
+          yield { type: 'block-start', index: 0, blockType: block.type }
+          yield block.type === 'tool-call'
+            ? { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments }
+            : { type: 'text-delta', index: 0, text: block.text }
+          yield { type: 'block-end', index: 0, block }
+          yield { type: 'usage', usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 } }
+          yield { type: 'finish', reason: { kind: block.type === 'tool-call' ? 'tool-calls' : 'stop' } }
+        })())
+      }`)
+    genOverlay[0].insert.push({ id: 'local-headless-gen-fixture', name: fixture4, config: {} })
+    const patch4 = join(tmp3, 'overlay4.yml')
+    writeFileSync(patch4, JSON.stringify(genOverlay))
+    const out4 = execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch4, '--json', 'headless gen fixture'], opts3)
+    const toolRes4 = out4.trim().split('\n').map(l => JSON.parse(l)).find(e => e.type === 'tool_result' && e.callId === 'h1')
+    assert.ok(toolRes4, 'bash tool result captured')
+    assert.equal(toolRes4.status, 'error')
+    assert.match(toolRes4.result, /Blocked in headless mode \(no approval channel\)/, 'headless.mjs ask->deny gives explicit reason instead of generic APPROVAL_UNAVAILABLE')
+
+    // Verify persisted session log from pass 3 passes DSH validateStoredEvents and
+    // restores session-scoped automated_settings changes via tool/result meta.decisions.
+    const loadPersist = createRequire(join(install, 'package.json'))
+    const persist = await import(pathToFileURL(loadPersist.resolve('@deepseek-ai/dsh-session-persistence')).href)
+    const { createSessionState, foldSessionState } = await import(pathToFileURL(join(here, '../lib/core.js')).href)
+    const ws3 = join(tmp3, 'sessions', readdirSync(join(tmp3, 'sessions'))[0])
+    const sessDirs3 = readdirSync(ws3)
+    let foundPack = false
+    for (const d of sessDirs3) {
+      const file = join(ws3, d, 'session.v4.jsonl.zstd')
+      const lines = zstdDecompressSync(readFileSync(file)).toString('utf8').trim().split('\n').map(JSON.parse)
+      const validated = persist.validateStoredEvents(lines[0].header ?? lines[0], lines.slice(1).map(l => l.event ?? l))
+      const folded = validated.reduce(foldSessionState, createSessionState())
+      if (folded.decisions.byId['pack-safety-block-private-key']) foundPack = true
+    }
+    assert.ok(foundPack, 'session-scoped apply_pack survived persistence and restored cleanly via validateStoredEvents + foldSessionState')
+
+    // Verify real Schemastery Config validation rejects unrunnable rules before save.
+    const { Config } = await import(pathToFileURL(join(here, '../index.js')).href)
+    assert.ok(Config, 'real Config schema loaded')
+    const badCfg = Config['~standard'].validate({
+      rules: [{ id: 'bad-tool', trigger: { kind: 'tool', name: '  ' }, prepare: { kind: 'template', template: 'x' }, action: 'guide' }],
+    })
+    assert.ok(Array.isArray(badCfg.issues) && badCfg.issues.length > 0, 'Config rejects blank tool name')
+    assert.equal(Config['~standard'].validate({}).issues, undefined, 'default Config validates cleanly')
+
+    console.log('PASS: live automated_settings & headless.mjs overlay (session scope, readonly guidance, ask->deny reason, persisted fold, Config validation, Prefix KV Cache intact)')
+  } finally {
+    rmSync(tmp3, { recursive: true, force: true })
+  }
+} catch(error) {
+  if (error.stdout) console.error(error.stdout.slice(-1200))
+  if (error.stderr) console.error(error.stderr.slice(0,900))
+  throw error
+} finally {
+  assert.equal(dirname(realpathSync(tmp)),root)
+  assert.match(basename(tmp),/^dsh-automated-contract-[a-zA-Z0-9]+$/)
+  rmSync(tmp,{recursive:true})
+}
