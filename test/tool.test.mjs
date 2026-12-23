@@ -602,15 +602,20 @@ test('tool-only operator-non-disturbance guardrails block model-authored ask pro
   // 5) apply_pack('safety-guardrails') installs non-ask rules and skips ask rules with a clear note
   const applied = planSettingsAction({ action: 'apply_pack', id: 'safety-guardrails' }, values())
   const addedIds = applied.values.rules.map(r => r.id)
-  assert.ok(addedIds.includes('pack-safety-deny-force-push'))
+  assert.ok(!addedIds.includes('pack-safety-deny-force-push'))
   assert.ok(addedIds.includes('pack-safety-block-private-key'))
   assert.ok(!addedIds.includes('pack-safety-ask-rm'))
   assert.match(applied.notes.join(' '), /Skipped interactive "ask" rule\(s\) from safety-guardrails/)
 
-  // 6) Cannot allow ask_user_question inside automated subagent preparers
+  // 6) Cannot allow ask_user_question inside automated subagent preparers (even with whitespace)
   fails(() => planSettingsAction({
     action: 'add', id: 'sub-ask', trigger_kind: 'turn-stopping',
     prepare: { kind: 'spawn', prompt: 'Check', tools: { allow: ['read', 'ask_user_question'] } },
+    rule_action: 'steer',
+  }, values()), 'AUTOMATED_SETTINGS_OPERATOR_ONLY')
+  fails(() => planSettingsAction({
+    action: 'add', id: 'sub-ask-space', trigger_kind: 'turn-stopping',
+    prepare: { kind: 'spawn', prompt: 'Check', tools: { allow: ['read', ' ask_user_question '] } },
     rule_action: 'steer',
   }, values()), 'AUTOMATED_SETTINGS_OPERATOR_ONLY')
 })

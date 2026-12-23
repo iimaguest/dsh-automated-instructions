@@ -1048,3 +1048,11 @@ test('always, command and trial rules validate what they need', () => {
   assert.throws(() => rule({ trigger: { kind: 'turn-stopping', afterEdits: 1 } }), /afterEdits/)
   assert.equal(triggerLabel({ kind: 'turn-stopping', afterEdits: true }), 'Before turn closes, if it saved files (max 1/turn)')
 })
+
+test('normalizeRule rejects unknown fields and typos instead of silently widening rules', () => {
+  const tmpl = { kind: 'template', template: 'hi' }
+  assert.throws(() => normalizeRule({ id: 'r', trigger: { kind: 'tool-pre', name: 'bash', matchh: 'rm -rf' }, prepare: tmpl }), /trigger\.matchh: unknown field/)
+  assert.throws(() => normalizeRule({ id: 'r', trigger: { kind: 'steps' }, prepare: { kind: 'template', template: 'hi', extra: 1 } }), /prepare\.extra: unknown field/)
+  assert.throws(() => normalizeRule({ id: 'r', trigger: { kind: 'steps' }, prepare: tmpl, coalesce: { everyStep: 2 } }), /coalesce\.everyStep: unknown field/)
+  assert.throws(() => normalizeRule({ id: 'r', trigger: { kind: 'steps' }, prepare: tmpl, typo: true }), /rules\[0\]\.typo: unknown field/)
+})

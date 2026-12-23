@@ -9,3 +9,7 @@
     - id: automated-instructions
       name: dsh-automated-instructions
       config: {}
+    - id: auxiliary-model-automated-instructions-detached
+      name: '@deepseek-ai/dsh-auxiliary-model/slot'
+      disabled: !!js "!ctx.get('auxiliaryModel')"
+      config: {}

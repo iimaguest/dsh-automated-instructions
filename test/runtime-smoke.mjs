@@ -146,7 +146,7 @@ try {
           }) + '\\n')
           let block
           if (isFork) {
-            block = { type: 'tool-call', id: 'f1', name: 'structured_output', arguments: JSON.stringify({ text: 'TEXT: fork-ok' }) }
+            block = { type: 'text', text: 'TEXT: fork-ok' }
           } else if (isMain) {
             mainStep += 1
             if (mainStep === 1) block = { type: 'tool-call', id: 't1', name: 'write', arguments: JSON.stringify({ file_path: 'forbidden.txt', content: 'no' }) }
@@ -265,20 +265,28 @@ try {
             root ??= id
             const n = count.get(id) ?? 0
             count.set(id, n + 1)
-            const reviewer = options.tools?.some((tool) => tool.name === 'structured_output')
+            const reviewer = JSON.stringify(options.messages).includes('review-prompt')
             const inChild = ['echo gated-command', 'echo reviewed-command > ran.txt'][n]
             call = id === root ? steps[n]
-              : reviewer ? n === 0 ? ['bash', { command: 'echo reviewed-command by the reviewer', description: 'look' }] : ['structured_output', { text: 'TEXT: review-marker' }]
+              : reviewer ? (n === 0 ? ['bash', { command: 'echo reviewed-command by the reviewer', description: 'look' }] : undefined)
                 : inChild ? ['bash', { command: inChild, description: 'child call' }] : undefined
             if (call?.[0] === 'job_output') call = [call[0], { ...call[1], job_id: job }]
             appendFileSync(${JSON.stringify(join(tmp5, 'requests5.jsonl'))}, JSON.stringify({ root: id === root, reviewer, n, messages: options.messages }) + '\\n')
+            const replyText = reviewer ? 'TEXT: review-marker' : 'done'
+            const block = call ? { type: 'tool-call', id: 'o' + id.slice(0, 4) + count.get(id), name: call[0], arguments: JSON.stringify(call[1]) } : { type: 'text', text: replyText }
+            yield { type: 'block-start', index: 0, blockType: block.type }
+            yield call ? { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments } : { type: 'text-delta', index: 0, text: replyText }
+            yield { type: 'block-end', index: 0, block }
+            yield { type: 'usage', usage: { inputTokens: 50, outputTokens: 5, totalTokens: 55 } }
+            yield { type: 'finish', reason: { kind: call ? 'tool-calls' : 'stop' } }
+            return
           }
-          const block = call ? { type: 'tool-call', id: 'o' + id.slice(0, 4) + count.get(id), name: call[0], arguments: JSON.stringify(call[1]) } : { type: 'text', text: 'done' }
+          const block = { type: 'text', text: 'done' }
           yield { type: 'block-start', index: 0, blockType: block.type }
-          yield call ? { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments } : { type: 'text-delta', index: 0, text: 'done' }
+          yield { type: 'text-delta', index: 0, text: 'done' }
           yield { type: 'block-end', index: 0, block }
           yield { type: 'usage', usage: { inputTokens: 50, outputTokens: 5, totalTokens: 55 } }
-          yield { type: 'finish', reason: { kind: call ? 'tool-calls' : 'stop' } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
         })())
       }`)
     const patch5 = join(tmp5, 'overlay5.yml')
@@ -356,7 +364,7 @@ try {
             count.set(id, n + 1)
             step = id === root ? rootSteps[n] ?? { text: 'end' }
               : n === 0 ? { call: ['bash', { command: 'cat a.md', description: 'run it' }] }
-                : { call: ['structured_output', { text: 'TEXT: a.md says one, the request said two' }] }
+                : { text: 'TEXT: a.md says one, the request said two' }
           } else step = review ? { call: ['no_action', { reason: 'finished' }] } : { text: 'summary of earlier work' }
           appendFileSync(${JSON.stringify(join(tmp6, 'requests6.jsonl'))}, JSON.stringify({
             who: !loop ? review ? 'keep-going' : 'summary' : id === root ? 'root' : 'reviewer', tools: options.tools?.map((tool) => tool.name), messages: options.messages,
@@ -397,7 +405,7 @@ try {
     assert.equal(roots6.slice(3).some((r) => r.messages.some((m) => m.source?.ruleId === 'check' && m.source.occurrence.endsWith(':2'))), false, 'a passing check is silent')
 
     const reviewers = by('reviewer')
-    assert.deepEqual(reviewers[0].tools.toSorted(), ['bash', 'glob', 'grep', 'read', 'structured_output'])
+    assert.deepEqual(reviewers[0].tools.toSorted(), ['bash', 'glob', 'grep', 'read'])
     assert.match(said(reviewers[0]), /write two into a\.md[\s\S]*a\.md/)
     assert.doesNotMatch(said(reviewers[0]), /REASONING-MARKER|Do not refactor unrelated code/, 'the reviewer starts clean')
     assert.match(said(by('keep-going')[0]), /REASONING-MARKER done/)

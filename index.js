@@ -34,7 +34,7 @@ import { TOOL_NAME, createAutomatedSettingsTool } from './lib/tool.js'
 import { createProjectionDefinition } from './lib/projection.js'
 import { createConfig, readSettings } from './lib/host/config.js'
 import { installDelivery } from './lib/host/deliver.js'
-import { HarnessError, Schema, defineTool, z } from './lib/host/dsh.js'
+import { AuxiliaryModel, HarnessError, Schema, defineTool, z } from './lib/host/dsh.js'
 import { appendFiring, readTrials } from './lib/host/firing-log.js'
 import { installPreparers } from './lib/host/prepare.js'
 import { installRecords, occurrenceKey } from './lib/host/records.js'
@@ -60,6 +60,30 @@ export async function apply(ctx, rawConfig) {
   const modelInfoInflight = new Set()
   const unavailable = new Set()
   const childToolPolicies = new Map()
+  const seamExecConsumed = new WeakMap()
+
+  function markSeamExec(record, exec, key) {
+    if (exec && typeof exec === 'object') {
+      let seen = seamExecConsumed.get(exec)
+      if (!seen) {
+        seen = new Set()
+        seamExecConsumed.set(exec, seen)
+      }
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    }
+    return host.rememberSeamConsumed(record, key)
+  }
+
+  const auxiliarySlot = typeof AuxiliaryModel?.bindSlot === 'function'
+    ? AuxiliaryModel.bindSlot(ctx, {
+        id: 'automated-instructions-detached',
+        label: { en: 'Detached checks', 'zh-CN': '独立检查' },
+        defaultModel: 'auxiliary',
+        defaultEffort: 'lowest',
+      })
+    : undefined
 
   const host = {
     ctx,
@@ -73,6 +97,7 @@ export async function apply(ctx, rawConfig) {
     modelInfoInflight,
     unavailable,
     childToolPolicies,
+    auxiliarySlot,
     recordFiring(record, rule, occurrence, detail) {
       if (!settings.logFirings) return
       log.info(`${rule.id} ${occurrence}: ${detail}`)
@@ -264,12 +289,17 @@ export async function apply(ctx, rawConfig) {
     if (record.seedPromise) await record.seedPromise
     if (sessions.get(record.id) !== record || record.skipped || !record.hasTurnStoppingRules || payload?.signal?.aborted) return
     const turn = payload?.turn ?? record.state.currentTurn ?? (record.state.turns + 1)
-    const rulesSnapshot = [...record.rules]
+    const isHeavyVerifier = (rule) => rule.trigger.afterEdits === true || rule.prepare.kind === 'spawn' || rule.prepare.kind === 'fork'
+    const rulesSnapshot = [...record.rules].toSorted((a, b) => Number(isHeavyVerifier(a)) - Number(isHeavyVerifier(b)))
     const deliveries = []
+    let continued = false
     for (const snapRule of rulesSnapshot) {
       if (payload?.signal?.aborted) break
       const rule = host.ruleOf(record, snapRule.id)
       if (!rule || !rule.enabled || rule.trigger.kind !== 'turn-stopping') continue
+      // If an earlier continuation check (e.g. Keep Going) already steered the turn
+      // to keep going, skip end-of-turn verifiers (e.g. Fresh Eyes) until it actually finishes.
+      if (continued && isHeavyVerifier(rule)) continue
       const minSteps = rule.trigger.minSteps ?? 0
       if (record.state.turnSteps < minSteps) continue
       const maxPerTurn = rule.trigger.maxPerTurn ?? 1
@@ -296,7 +326,10 @@ export async function apply(ctx, rawConfig) {
         if (sessions.get(record.id) !== record || payload?.signal?.aborted) return
         if (!host.isCurrent(record, rule)) continue
         const outcome = host.settle(record, rule, firing, prepared)
-        if (outcome.kind === 'message') deliveries.push({ rule, body: outcome.body, firing })
+        if (outcome.kind === 'message') {
+          deliveries.push({ rule, body: outcome.body, firing })
+          if (!isHeavyVerifier(rule)) continued = true
+        }
       } catch (error) {
         if (controller.signal.aborted || payload?.signal?.aborted) {
           if (payload?.signal?.aborted) break
@@ -425,7 +458,7 @@ export async function apply(ctx, rawConfig) {
       const cid = getCallId()
       const occurrence = `tool-pre:${toolName}:${cid}`
       const key = occurrenceKey(rule.id, occurrence)
-      if (!host.rememberSeamConsumed(record, key)) return 'skip'
+      if (!markSeamExec(record, exec, key)) return 'skip'
       if (!isGate) record.lastPrepared.set(rule.id, generatedStep)
       const rawTemplate = promptOf(rule.prepare)
       const firing = {
@@ -560,7 +593,7 @@ export async function apply(ctx, rawConfig) {
       const cid = getCallId()
       const occurrence = `tool-post:${toolName}:${cid}`
       const key = occurrenceKey(rule.id, occurrence)
-      if (!host.rememberSeamConsumed(record, key)) continue
+      if (!markSeamExec(record, exec, key)) continue
       if (!isGate) record.lastPrepared.set(rule.id, generatedStep)
       const rawTemplate = promptOf(rule.prepare)
       const firing = {

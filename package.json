@@ -1,6 +1,6 @@
 {
   "name": "dsh-automated-instructions",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Deterministic triggers that prepare text and steer it into a DSH session: compaction reminders, step and turn cadences, tool and file events, and model-backed checks. Host-only core plus an optional composer dock that shows each session's rules live and records every change as a readable command in the session log.",
   "type": "module",
   "license": "Apache-2.0",
@@ -46,7 +46,7 @@
   ],
   "engines": {
     "node": ">=20.3.0",
-    "dsh": "^0.3.0-rc.1"
+    "dsh": "^0.3.0-rc.1 || ^0.4.0-alpha.1"
   },
   "dsh": {
     "bundle": {

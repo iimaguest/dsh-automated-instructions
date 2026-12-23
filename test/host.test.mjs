@@ -3464,3 +3464,61 @@ test('Keep Going shows its reviewer only the last message', async () => {
   await h.emitTurnStopping({ agent: h.agent, turn: 1 })
   assert.equal(h.calls.length, 1)
 })
+
+test('0.5.0 bug fixes: reused callId still denies, max-tokens wakes, model switch clears drift snapshot, and Keep Going defers Fresh Eyes', async () => {
+  // 1) Reused callId on two separate exec objects still denies both calls.
+  const h1 = harness()
+  await apply(h1.ctx, baseConfig([{
+    id: 'deny-rm', action: 'deny', trigger: { kind: 'tool-pre', name: 'bash', match: 'rm -rf' },
+    prepare: { kind: 'template', template: 'no rm' },
+  }]))
+  await settle()
+  const first = await h1.emitToolPre({ agent: h1.agent, name: 'bash', callId: 'call_0', args: { command: 'rm -rf /tmp/a' } })
+  const second = await h1.emitToolPre({ agent: h1.agent, name: 'bash', callId: 'call_0', args: { command: 'rm -rf /tmp/b' } })
+  assert.equal(first?.kind, 'deny')
+  assert.equal(second?.kind, 'deny')
+
+  // 2) max-tokens allows steering wake (Long-Session Autopilot continuation).
+  const h2 = harness()
+  await apply(h2.ctx, baseConfig([{
+    id: 'cont', action: 'steer', trigger: { kind: 'turn-reasons', reasons: ['max-tokens'] },
+    prepare: { kind: 'template', template: 'continue' },
+  }]))
+  await settle()
+  h2.agent.status = 'idle'
+  h2.append('turn/start', { turn: 1 })
+  h2.append('turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
+  await settle()
+  assert.equal(h2.calls[0]?.kind, 'steer')
+
+  // 3) Keep Going steering defers Fresh Eyes until the turn actually finishes.
+  const h3 = harness()
+  let spawnRuns = 0
+  let detachedRuns = 0
+  const get3 = h3.ctx.get
+  const llm3 = { stream: async function* () {
+    detachedRuns += 1
+    const call = detachedRuns === 1
+      ? { name: 'intervene', arguments: JSON.stringify({ text: 'Run the tests now.' }) }
+      : { name: 'no_action', arguments: '{"reason":"done"}' }
+    yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'r', ...call } }
+    yield { type: 'finish', reason: { kind: 'tool-calls' } }
+  } }
+  const subagents3 = { startActivation: async () => {
+    spawnRuns += 1
+    return { result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'TEXT: gap found' }] }), dispose() {} }
+  } }
+  h3.ctx.get = (name) => (name === 'llm' ? llm3 : name === 'subagents' ? subagents3 : get3(name))
+  await apply(h3.ctx, baseConfig([...packRules('fresh-eyes'), ...packRules('keep-going')]))
+  await settle()
+  h3.append('turn/start', { turn: 1 })
+  h3.append('tool/result', { name: 'write', callId: 'w1', meta: { path: '/repo/a.js' }, message: { toolCallId: 'w1', content: [{ type: 'text', text: 'ok' }] } })
+  h3.append('assistant/message', { message: { content: [{ type: 'text', text: 'Now running the tests:' }] } })
+  await h3.emitTurnStopping({ agent: h3.agent, turn: 1 })
+  assert.equal(spawnRuns, 0, 'Fresh Eyes waits when Keep Going continues the turn')
+  assert.match(h3.calls[0].message.content[0].text, /Run the tests now\./)
+  h3.append('assistant/message', { message: { content: [{ type: 'text', text: 'Done.' }] } })
+  await h3.emitTurnStopping({ agent: h3.agent, turn: 1 })
+  assert.equal(spawnRuns, 1, 'Fresh Eyes runs once the turn actually tries to close')
+  assert.match(h3.calls[1].message.content[0].text, /gap found/)
+})
