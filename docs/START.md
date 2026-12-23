@@ -1,6 +1,6 @@
 # Automated instructions · 0.5.0
 
-Open **Configure** under the plugin component. Choose a pack, preview its instruction, then **Add to draft**. Scroll to **Default rules**, adjust the cadence if needed and **Save**. These are profile defaults. The composer dock and `/automated` commands affect just the open conversation. A session override wins until `/automated reset`.
+Open **Plugins → Automated instructions**, then click **Automated instructions** under **Components**. Choose a pack, preview its instruction, then **Add to draft**. Scroll to **Default rules**, adjust the cadence if needed and **Save**. These are profile defaults. The composer dock and `/automated` commands affect just the open conversation. A session override wins until `/automated reset`.
 
 Only the built-in compaction reminder starts enabled. It restores bounded user text, not the contents of attachments. The optional correlator compares summaries against user messages and recent tool results. Enable it only if a forked reviewer may process that material.
 

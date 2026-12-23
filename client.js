@@ -134,7 +134,7 @@ window.__ModuleLoader__.load({
       settingsToolOff: 'Off — the tool is not registered at all.',
       settingsToolOn: 'On — the model can call automated_settings.',
       settingsWakeBudget: 'How many times a session may wake an idle agent.',
-      sessionHint: 'Only this session changes. For profile defaults, open Plugins → Automated instructions → Configure.',
+      sessionHint: 'Only this session changes. For profile defaults, open Plugins → Automated instructions and click its entry under Components.',
       wakes: 'wake-ups used',
     }
 

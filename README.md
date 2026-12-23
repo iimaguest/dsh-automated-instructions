@@ -24,7 +24,7 @@ else; that line is what the rule list is rebuilt from after a restart or a
 fork.
 
 **0.5.0 · DSH ^0.3.0-rc.1** — [Pack catalog, costs and quick start](docs/START.md).
-Open Plugins → Installed → Automated instructions → Configure. Choose a pack,
+Open Plugins → Automated instructions, then click its entry under Components. Choose a pack,
 Add to draft, review Default rules, then Save. Ask the agent to list the packs
 or call `automated_settings` with `packs`, `apply_pack` or `remove_pack`.
 All packs are opt-in, and any of them can run on trial first. Modified copies are protected. `0` means unlimited wakes.
