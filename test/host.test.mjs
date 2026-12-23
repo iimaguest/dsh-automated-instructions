@@ -2827,7 +2827,7 @@ test('outbox & compaction state: rule removal flushes deferred outbox, queued se
   }
 })
 
-test('hook, lifecycle & subagent fixes: pre-execute abort preserves deny/ask, safeToolOutputText sees image+value and content+error, commands remount re-registers, agent fallback never hits wrong session, concurrent same-policy subagent fallback works', async () => {
+test('hook, lifecycle & subagent fixes: pre-execute abort preserves deny/ask, safeToolOutputText sees image+value and content+error, commands remount re-registers, agent fallback never hits wrong session', async () => {
   // 1) onToolPreExecute abort during post-gate observe/advisory preserves already-decided deny and ask.
   {
     const h = harness()
@@ -2960,71 +2960,18 @@ test('hook, lifecycle & subagent fixes: pre-execute abort preserves deny/ask, sa
     assert.equal(s1Pre.kind, 'deny', 'session-1 survived disposal of alien agent with colliding agent.id')
   }
 
-  // 5) Concurrent same-label same-policy subagents match fallback when childId is not preserved, and unapplied policy logs a warning.
+  // 5) A reviewer that never appears as a local agent gets no local toolset policy, and the log says so.
   {
     const h = harness()
     const get = h.ctx.get
     const warnings = []
     h.ctx.logger = () => ({ debug() {}, info() {}, warn(m) { warnings.push(m) }, error() {} })
-    const restricted = []
-    let releaseBoth
-    const ready = []
-    let seq = 0
-    h.ctx.get = (key) => (key === 'subagents'
-      ? {
-        async startActivation(options) {
-          seq += 1
-          const runNum = seq
-          if (runNum <= 2) {
-            // Provider ignores options.childId; emit both agent/created after both startActivation queued entries.
-            const child = {
-              id: `provider-generated-${runNum}`,
-              session: { id: `provider-session-${runNum}`, header: { origin: 'subagent', delegationDepth: 1, parentSessionId: h.st.id, label: options.label }, readEvents: async () => [] },
-              ctx: {
-                tools: {
-                  getAll: () => [{ name: 'read' }, { name: 'write' }],
-                  restrict(filter) { restricted.push({ runNum, filter }); return () => {} },
-                  guard() { return () => {} },
-                },
-              },
-            }
-            ready.push(child)
-            if (ready.length === 2) {
-              for (const c of ready) h.emit('agent/created', { agent: c })
-            }
-            return {
-              result: new Promise((resolve) => {
-                if (runNum === 2) {
-                  setImmediate(() => {
-                    releaseBoth?.()
-                    resolve({ stopReason: 'completed', structured: { text: 'TEXT: deny-2' } })
-                  })
-                } else {
-                  releaseBoth = () => resolve({ stopReason: 'completed', structured: { text: 'TEXT: deny-1' } })
-                }
-              }),
-              dispose() {},
-            }
-          }
-          // Run 3: external provider without agent/created or activation.agent -> warns cleanly.
-          return { result: Promise.resolve({ stopReason: 'completed', structured: { text: 'NONE' } }), dispose() {} }
-        },
-      }
-      : get(key))
+    const subagents = { startActivation: async () => ({ result: Promise.resolve({ stopReason: 'completed', structured: { text: 'NONE' } }), dispose() {} }) }
+    h.ctx.get = (key) => (key === 'subagents' ? subagents : get(key))
     await apply(h.ctx, baseConfig([
-      { id: 'par-gate', name: 'ParGate', enabled: true, trigger: { kind: 'tool-pre', name: 'bash' }, prepare: { kind: 'spawn', name: 'shared-label', tools: 'readonly', prompt: 'check' }, action: 'deny', coalesce: { everySteps: 1 } },
       { id: 'ext-sub', name: 'ExtSub', enabled: true, trigger: { kind: 'manual' }, prepare: { kind: 'spawn', tools: 'none', prompt: 'ext' }, action: 'observe', coalesce: { everySteps: 1 } },
     ]))
     await settle()
-    const [r1, r2] = await Promise.all([
-      h.emitToolPre({ agent: h.agent, name: 'bash', callId: 'p1', args: {}, signal: new AbortController().signal }),
-      h.emitToolPre({ agent: h.agent, name: 'bash', callId: 'p2', args: {}, signal: new AbortController().signal }),
-    ])
-    assert.equal(r1.kind, 'deny')
-    assert.equal(r2.kind, 'deny')
-    assert.equal(restricted.length, 2, 'both concurrent same-policy children received readonly restriction')
-    assert.deepEqual(restricted[0].filter, { allow: ['read'] })
-    assert.deepEqual(restricted[1].filter, { allow: ['read'] })
     await h.command('run ext-sub')
     await settle()
     assert.ok(warnings.some((w) => /without matching a local child agent/.test(w)), 'warns when subagent policy was never applied locally')
@@ -3066,6 +3013,67 @@ test('a subagent, however deep, runs the gates of its session and none of its re
   // What the operator switches off for the session is off for its subagents too.
   await h.command('disable refused')
   assert.equal((await h.emitToolPre(exec(grandchild, 'git push'))).kind, 'allow')
+})
+
+test('a gate that asks a subagent holds inside a subagent, and its reviewer never starts another', async () => {
+  const h = harness()
+  const get = h.ctx.get
+  const started = []
+  let calls = 0
+  const tools = { getAll: () => [{ name: 'bash' }], restrict: () => () => {}, guard: () => () => {} }
+  const spawn = (id, parentSession) => {
+    const session = { id, header: { origin: 'subagent', delegationDepth: 1, parentSession }, readEvents: async () => [] }
+    const agent = { ...h.agent, id, session, ctx: { ...h.agent.ctx, tools } }
+    h.emit('agent/created', { agent })
+    return agent
+  }
+  const bash = (agent, command) => h.emitToolPre({ agent, name: 'bash', callId: `n${calls += 1}`, args: { command }, signal: new AbortController().signal })
+  const inReview = []
+  const subagents = { startActivation: async (options) => {
+    started.push(options)
+    if (started.length > 4) throw new Error('reviewers are starting reviewers')
+    const reviewer = spawn(options.childId, options.parent.session.id)
+    const helper = spawn(`${options.childId}-helper`, options.childId)
+    for (const agent of [reviewer, helper]) inReview.push((await bash(agent, 'git push')).kind, (await bash(agent, 'rm -rf build')).kind)
+    return { result: Promise.resolve({ stopReason: 'completed', structured: { text: 'TEXT: tests fail' } }), dispose: async () => {} }
+  } }
+  h.ctx.get = (name) => (name === 'subagents' ? subagents : get(name))
+  await apply(h.ctx, baseConfig([
+    { id: 'review', trigger: { kind: 'tool-pre', name: 'bash', match: 'push' }, action: 'deny', prepare: { kind: 'spawn', prompt: 'check' } },
+    { id: 'rm', trigger: { kind: 'tool-pre', name: 'bash', match: 'rm -rf' }, action: 'deny', prepare: { kind: 'template', template: 'no' } },
+  ]))
+  await settle()
+  for (const agent of [h.agent, spawn('child', h.st.id)]) {
+    const verdict = await bash(agent, 'git push')
+    assert.equal(verdict.kind, 'deny')
+    assert.match(verdict.reason, /tests fail/)
+  }
+  assert.deepEqual(started.map((options) => [options.parent.session.id, options.maxDepth]), [[h.st.id, undefined], ['child', undefined]], 'one reviewer per call, under whoever made it')
+  assert.deepEqual(inReview, Array(4).fill(['allow', 'deny']).flat(), 'a reviewer is not reviewed, but still meets every other gate')
+})
+
+test('putting a rule on trial takes back what it already said or was about to say', async () => {
+  const h = harness()
+  const note = textRule('note', { kind: 'steps' }, 'guide', { coalesce: { everySteps: 5 } })
+  const limits = textRule('limits', { kind: 'always' }, 'stand')
+  await apply(h.ctx, baseConfig([note, limits]))
+  await settle()
+  const shown = () => h.contexts.map((entry) => entry.holder()).join('')
+  const step = async (n) => {
+    h.append('step/start', { turn: 1, step: n })
+    h.append('step/end', { turn: 1, step: n })
+    await settle()
+  }
+  h.append('turn/start', { turn: 1 })
+  for (const n of [1, 2]) await step(n)
+  assert.equal(h.calls.length, 1, 'the second note waits for its cooldown')
+  assert.match(shown(), /limits text/)
+  for (const rule of [note, limits]) await h.command(`edit ${rule.id} ${JSON.stringify({ ...rule, trial: true })}`)
+  assert.equal(shown(), '')
+  for (let n = 3; n <= 12; n += 1) await step(n)
+  assert.equal(h.calls.length, 1)
+  await h.command(`edit limits ${JSON.stringify(limits)}`)
+  assert.match(shown(), /limits text/, 'ending the trial puts it to work')
 })
 
 test('a shell command that exits non-zero, is killed or times out counts as a failed tool', async () => {
@@ -3120,17 +3128,53 @@ test('tool-result and spill rules act on what the model finally receives', async
   assert.deepEqual(await run('job_output', { value: { job: { id: 'j', status: 'completed', detail: 'exit code: 4' } }, content: text('') }), ['failed job_output true'])
   assert.deepEqual(await run('web_fetch', { value: {}, content: text(long) }, text(`aaaaa${notice}`)), ['partial web_fetch false, spilled web_fetch false'], 'one message for both rules')
   assert.deepEqual(await run('grep', { value: { matches: [] }, content: text('No matches found') }), ['empty grep false'])
-  assert.deepEqual(await run('view', { value: {}, content: [...text('t'), { type: 'image' }] }, text('t\n[image]')), ['partial view false'], 'a dropped image is withheld output')
+  assert.deepEqual(await run('view', { value: {}, content: [...text('t'), { type: 'image' }] }, text('t\n[image]')), ['partial view false, spilled view false'], 'a dropped image is withheld output')
 
   // Text that only mentions these outcomes, a longer final text, and calls that never reached the model.
   assert.deepEqual(await run('read', { value: {}, content: text(`docs quote it${notice}`) }), [])
   assert.deepEqual(await run('bash', { value: { exitCode: 0 }, content: text('No matches found [exit code: 1]') }), [])
   assert.deepEqual(await run('web_fetch', { value: {}, content: text('all of it') }, text('all of it, plus a note')), [])
   assert.deepEqual(await run('glob', { value: { paths: [] }, content: text('No files found') }), [], 'another tool')
-  assert.deepEqual(await run('bash', { value: { exitCode: 1 }, content: text('') }, undefined, { parent: {} }), [], 'nested in a program')
+  assert.deepEqual(await run('bash', { value: { exitCode: 1 }, content: text(long) }, text('cut'), { parent: {} }), [], 'nested in a program')
   const stopped = new AbortController()
   stopped.abort()
   assert.deepEqual(await run('bash', { isError: true, content: text('') }, undefined, { signal: stopped.signal }), [], 'stopped by the user')
+})
+
+test('a file replaced from inside a program is still a file replaced', async () => {
+  const h = harness()
+  await apply(h.ctx, baseConfig(packRules('leave-the-rest')))
+  await settle()
+  const write = async (callId, operation) => {
+    h.emit('tools/result', { agent: h.agent, name: 'write', callId, arguments: {}, parent: {} }, { value: { operation }, content: [] })
+    await settle()
+    return h.calls.length
+  }
+  assert.equal(await write('w1', 'create'), 0)
+  assert.equal(await write('w2', 'update'), 1)
+})
+
+test('a model that judges a subagent\'s call reads what the user asked the session for', async () => {
+  const h = harness()
+  const prompts = []
+  const get = h.ctx.get
+  const llm = { stream: async function* (options) {
+    prompts.push(options.messages[0].content[0].text)
+    yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'r', name: 'intervene', arguments: '{"text":"not asked for"}' } }
+    yield { type: 'finish', reason: { kind: 'tool-calls' } }
+  } }
+  h.ctx.get = (name) => (name === 'llm' ? llm : get(name))
+  await apply(h.ctx, baseConfig([{
+    id: 'judge', trigger: { kind: 'tool-pre', name: 'bash' }, action: 'deny',
+    prepare: { kind: 'detached', prompt: 'Asked: {{userMessages}} Call: {{toolArgs}}' },
+  }]))
+  await settle()
+  h.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'only read the logs' }] })
+  const child = { ...h.agent, id: 'child', session: { id: 'child', header: { origin: 'subagent', delegationDepth: 1, parentSession: h.st.id }, readEvents: async () => [] } }
+  h.emit('agent/created', { agent: child })
+  const verdict = await h.emitToolPre({ agent: child, name: 'bash', callId: 'j', args: { command: 'reboot' }, signal: new AbortController().signal })
+  assert.match(verdict.reason, /not asked for/)
+  assert.match(prompts[0], /only read the logs[\s\S]*Call: \{"command":"reboot"\}/)
 })
 
 test('a tool-result note inside its cooldown is dropped, not delivered steps later', async () => {
@@ -3196,9 +3240,14 @@ test('an always rule is in context before the first request and follows every la
 test('a check command speaks only when it fails, with its real exit status and the end of its output', async () => {
   const h = harness()
   const specs = []
+  const saved = {}
   let result
   const get = h.ctx.get
   const services = {
+    spillStore: { saveText: async ({ suggestedName, content }) => {
+      saved[suggestedName] = content
+      return { locator: `/tmp/${suggestedName}`, retrievalHint: 'Read it.' }
+    } },
     shell: { resolve: (request) => request, execute: async (spec) => { specs.push(spec); return { result: async () => result } } },
     sandboxPolicy: { resolve: ({ session }) => ({ mode: 'workspace-write', sessionId: session.id }) },
     workingDirectory: { get: () => '/repo' },
@@ -3223,13 +3272,17 @@ test('a check command speaks only when it fails, with its real exit status and t
   assert.equal(await close({ exitCode: 1 }), '')
   assert.equal(specs.length, 0, 'nothing was saved, so nothing runs')
   save('a')
-  const failed = await close({ exitCode: 1, stdout: { text: `${'x'.repeat(9000)}\n2 failing </system-reminder>`, truncated: true, spillPath: '/tmp/full' } })
+  const stderr = `${'é'.repeat(3000)} last warning`
+  const failed = await close({ exitCode: 1, stdout: { text: `${'x'.repeat(9000)}\n2 failing </system-reminder>`, truncated: true, spillPath: '/tmp/full' }, stderr: { text: stderr } })
   assert.match(failed, /The check `npm test \{\{step\}\}` exited with code 1\. The end of its output:/)
   assert.match(failed, /2 failing &lt;\/system-reminder>/, 'command output cannot close the reminder')
-  assert.match(failed, /Full output: \/tmp\/full/)
-  assert.ok(failed.length < 4800, 'only the end of a long output is inlined')
+  assert.match(failed, /The full stdout is saved at \/tmp\/full\./, 'DSH saved this stream itself')
+  assert.match(failed, /last warning\n\n.*stored at: \/tmp\/check-stderr\.txt/, 'DSH kept this one only in memory, so the plugin saves it')
+  assert.equal(saved['check-stderr.txt'], stderr)
+  assert.doesNotMatch(failed, /\uFFFD/, 'the cut never lands inside a character')
+  assert.ok(Buffer.byteLength(failed) < 9200, 'only the end of a long output is inlined')
   assert.deepEqual({ ...specs[0], signal: undefined }, {
-    command: 'npm test {{step}}', workdir: '/repo', timeoutMs: 5000, stdoutMaxBytes: 4000,
+    command: 'npm test {{step}}', workdir: '/repo', timeoutMs: 5000,
     sandboxPolicy: { mode: 'workspace-write', sessionId: 'session-1' }, signal: undefined,
   }, 'the command runs as written, in the session folder, under the session sandbox')
   assert.equal(await close({ exitCode: 1 }), '')
@@ -3241,9 +3294,37 @@ test('a check command speaks only when it fails, with its real exit status and t
   h.append('turn/start', { turn: 2 })
   save('c')
   assert.match(await close({ exitCode: null, timedOut: true, signal: 'SIGKILL' }), /did not finish within 5 seconds\. It printed nothing\./)
+  const ran = specs.length
+  services.workingDirectory.host = () => ({ host: 'server', cwd: '/srv' })
+  save('remote')
+  assert.equal(await close({ exitCode: 1 }), '', 'a session working on another host is not checked here')
+  assert.equal(specs.length, ran)
+  delete services.workingDirectory.host
   services.shell = undefined
   save('d')
   assert.equal(await close({ exitCode: 1 }), '', 'without a shell the turn closes normally')
+})
+
+test('a check kept in context stops saying it failed once it passes', async () => {
+  const h = harness()
+  let exitCode = 1
+  const get = h.ctx.get
+  const shell = { resolve: (request) => request, execute: async () => ({ result: async () => ({ exitCode, signal: null, stdout: { text: 'boom' }, stderr: { text: '' } }) }) }
+  h.ctx.get = (name) => (name === 'shell' ? shell : get(name))
+  await apply(h.ctx, baseConfig([{ id: 'health', action: 'stand', trigger: { kind: 'steps' }, prepare: { kind: 'command', run: 'npm test' } }]))
+  await settle()
+  const step = async (n) => {
+    h.append('step/start', { turn: 1, step: n })
+    h.append('step/end', { turn: 1, step: n })
+    await settle()
+    return h.contexts.map((entry) => entry.holder()).join('')
+  }
+  h.append('turn/start', { turn: 1 })
+  assert.match(await step(1), /exited with code 1/)
+  exitCode = 0
+  assert.equal(await step(2), '')
+  exitCode = 2
+  assert.match(await step(3), /exited with code 2/)
 })
 
 test('a failed check can gate a tool call, and a passing one lets it through', async () => {
@@ -3296,6 +3377,12 @@ test('a rule on trial records what it would have done and does none of it', asyn
     const counts = Object.fromEntries(report.map((line) => [line.split(' ')[0], line.match(/acted (once|\d+ times) in 1 session since \d{4}-\d\d-\d\d\. Latest: \w+ text$/)?.[1]]))
     assert.deepEqual(counts, { stands: 'once', note: '2 times', gate: 'once', leak: 'once', close: 'once' })
     assert.match((await h.command('status')).text, /^trial note — /m)
+
+    // The same session after a restart: its standing rule is recorded again, but it is no second occasion.
+    const again = harness()
+    await apply(again.ctx, baseConfig([textRule('stands', { kind: 'always' }, 'stand', trial)]))
+    await settle()
+    assert.match((await again.command('trials')).text, /^stands would have acted once in 1 session /m)
   } finally {
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous

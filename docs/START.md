@@ -43,6 +43,8 @@ Each pack installs one or more editable rules. Applying twice does not overwrite
 
 Every pack is off until you add it. Apart from Safety Guardrails, no pack searches a tool's output for wording. They act on what DSH reports: exit codes, truncation flags, match counts and saved files.
 
+An update never rewrites a rule you already have. To get a pack's new wording, remove the rule and add the pack again.
+
 ## Try a pack first
 
 **Add on trial** installs a pack that records when it would have acted, and does nothing else. `/automated trials` then says how often that was, across sessions. Clear **On trial** in the rule's *More options* to let it act. A pack that calls a model still makes the call while on trial, because its answer decides whether it would have acted.
@@ -51,11 +53,11 @@ Every pack is off until you add it. Apart from Safety Guardrails, no pack search
 
 A rule can run a command and speak only when it fails. The agent gets the exit code and the end of the real output; exit code 0 is silent.
 
-1. Add a rule. **When**: *Before a turn closes*, with *Only if files were saved since the last time*.
+1. Add a rule. **When**: *Before a turn closes*, at most 3 times per turn, with *Only if files were saved since the last time*. The agent's fix is then checked again.
 2. **Then**: *Steer at next step*.
 3. **More options → Who writes the message**: *A command*. Type the command, for example `npm test`.
 
-With *Before a tool executes* and *Deny tool call*, the same command becomes a gate: `git push` is refused while the tests fail. The command runs in the session's folder under the session's sandbox. It is your command, not the agent's: the agent cannot create, change or enable one, and it does not pass through approvals. A rule in the profile runs in every project, so for one project add it from the composer dock instead.
+With *Before a tool executes* (tool `bash`, args contain `git push`) and *Deny tool call*, the same command becomes a gate: the push is refused while the tests fail. Without those two filters it would run before every tool call. The command runs in the session's folder under the session's sandbox. It is your command, not the agent's: the agent cannot create, change or enable one, and it does not pass through approvals. A rule in the profile runs in every project, so for one project add it from the composer dock instead.
 
 ## Conversation views
 

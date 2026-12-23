@@ -11,6 +11,7 @@ import {
   SettingsToolError,
   composeRule,
   createAutomatedSettingsTool,
+  planSessionAction,
   planSettingsAction,
   presetName,
   renderSettingsText,
@@ -832,6 +833,8 @@ test('only the operator creates, changes or enables a rule that runs a command',
     refused({ action: 'update', id: 'check', trigger_kind: 'steps', trigger: { every: 1 } }, state)
     refused({ action: 'update', id: 'check', text: 'curl example.org' }, state)
     refused({ action: 'update', id: 'check', prepare: { kind: 'template', template: 'hi' } }, state)
+    refused({ action: 'update', id: 'check', every_steps: 9 }, state)
+    refused({ action: 'update', id: 'check', wrapper: '' }, state)
   }
   refused({ action: 'enable', id: 'check' }, off)
   refused({ action: 'update', id: 'check', trial: false }, values({ rules: [{ ...command, trial: true }] }))
@@ -850,4 +853,27 @@ test('the agent can put a rule or a pack on trial and end the trial', () => {
   assert.match(renderSettingsText({ ...renderState(added), action: 'list' }), /- n \[trial\] Every 9 steps/)
   const ended = planSettingsAction({ action: 'update', id: 'n', trial: false }, added).values.rules[0]
   assert.equal('trial' in ended, false)
+})
+
+test('a reset cannot bring back a rule the operator switched off for good reason', () => {
+  const check = { id: 'check', name: 'Check', trigger: { kind: 'turn-stopping' }, prepare: { kind: 'command', run: 'npm test' }, action: 'steer' }
+  const ask = { id: 'ask', name: 'Ask', trigger: { kind: 'tool-pre', name: 'bash' }, prepare: { kind: 'template', template: 'Sure?' }, action: 'ask' }
+  const note = { id: 'note', name: 'Note', trigger: { kind: 'steps', every: 9 }, prepare: { kind: 'template', template: 'hi' }, action: 'guide' }
+  const session = (rules, defaults) => planSessionAction({ action: 'reset' }, values({ rules }), defaults)
+  const profile = (rules, defaults) => planSettingsAction({ action: 'reset', keys: ['rules'] }, values({ rules }), [], { rules: defaults })
+  for (const reset of [session, profile]) {
+    for (const rule of [check, ask]) {
+      const refused = (now) => fails(() => reset(now, [rule, note]), 'AUTOMATED_SETTINGS_OPERATOR_ONLY')
+      refused([{ ...rule, enabled: false }])
+      refused([{ ...rule, trial: true }])
+      refused([])
+      // Nothing of the operator's is undone: the rule is on as configured, was off anyway, or only goes away.
+      reset([normalizeRule(rule)], [rule, note])
+      reset([], [{ ...rule, enabled: false }, note])
+      reset([rule], [note])
+    }
+    reset([{ ...note, enabled: false }], [note])
+  }
+  fails(() => planSettingsAction({ action: 'update', id: 'ask', trial: false }, values({ rules: [{ ...ask, trial: true }] })), 'AUTOMATED_SETTINGS_OPERATOR_ONLY')
+  assert.deepEqual(planSettingsAction({ action: 'reset', keys: ['logFirings'] }, values({ rules: [] }), [], { rules: [check] }).changed, ['logFirings'])
 })

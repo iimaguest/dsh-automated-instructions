@@ -43,9 +43,6 @@ import { json } from './lib/host/text.js'
 
 const CLOCK_TICK_MS = 30_000
 
-/** Opens the location part of the notice DSH appends to a result it saved to a file. */
-const SPILL_NOTICE = 'Full formatted result stored at:'
-
 export const Config = createConfig(Schema)
 
 export const name = 'automated-instructions'
@@ -663,9 +660,11 @@ export async function apply(ctx, rawConfig) {
     returnedContent.delete(exec)
     const record = host.recordForAgent(exec?.agent)
     if (!record?.hasToolResultRules || record.skipped || exec.name === TOOL_NAME) return
-    // A nested call returns to the program that made it, not to the model; a
-    // call the user stopped has no outcome to remark on.
-    if (exec.parent !== undefined || exec.signal?.aborted) return
+    // A call the user stopped has no outcome to remark on.
+    if (exec.signal?.aborted) return
+    // What a program's own call returned went to the program, not to the model,
+    // so only what it did to a file is worth a remark.
+    const nested = exec.parent !== undefined
     const { value, meta, content } = result ?? {}
     const isError = result?.isError === true || result?.error != null
     const withheld = !isError && isWithheld(returned, content)
@@ -673,7 +672,8 @@ export async function apply(ctx, rawConfig) {
     const failed = toolOutcome('failed', call)
     for (const rule of [...record.rules]) {
       const { kind, name: only, outcome = 'failed' } = rule.trigger
-      const due = kind === 'spill' ? withheld && textOfBlocks(content).includes(SPILL_NOTICE)
+      if (nested && outcome !== 'overwrote') continue
+      const due = kind === 'spill' ? withheld
         : kind === 'tool-result' && (only === undefined || only === call.name) && toolOutcome(outcome, call)
       if (!due) continue
       const text = promptOf(rule.prepare)
@@ -818,7 +818,7 @@ export async function apply(ctx, rawConfig) {
         const descriptors = settingsService.describe({ redactSecrets: true })
         const row = (Array.isArray(descriptors) ? descriptors : [])
           .find((descriptor) => String(descriptor?.ns) === ENTRY_ID)
-        if (row) return { values: row.value ?? {}, revision: row.revision }
+        if (row) return { values: row.value ?? {}, revision: row.revision, base: row.base }
       } catch (error) {
         log.warn(`settings describe failed: ${String(error)}`)
       }
@@ -856,6 +856,7 @@ export async function apply(ctx, rawConfig) {
           agentTool: settings.agentTool,
           rules: record.rules,
         },
+        defaults: settings.rules,
         overrides: Object.keys(record.decisions.byId),
       }),
       apply: async (ops) => {

@@ -1,7 +1,7 @@
 // Run from the checkout with the DSH shell environment. No profile edits,
 // network provider, browser, child AI or credentials are required.
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, basename } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -176,7 +176,6 @@ try {
     const reqs2 = readFileSync(join(tmp2, 'requests2.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
     const main2 = reqs2.filter(r => r.isMain)
     const forks2 = reqs2.filter(r => r.isFork)
-    const { existsSync } = await import('node:fs')
     const turnStarts = out2.trim().split('\n').map(l => JSON.parse(l)).filter(e => e.type === 'status' && e.phase === 'turn_start')
 
     assert.equal(turnStarts.length, 1, 'turn-stopping keeps continuation in the same turn')
@@ -225,6 +224,7 @@ try {
       note('failed'), note('partial'), note('empty'), note('overwrote'),
       { id: 'spilled', trigger: { kind: 'spill' }, action: 'guide', prepare: { kind: 'template', template: 'outcome-spilled' } },
       { id: 'gate', trigger: { kind: 'tool-pre', name: 'bash', match: 'gated-command' }, action: 'deny', prepare: { kind: 'template', template: 'gate-marker' } },
+      { id: 'reviewed', trigger: { kind: 'tool-pre', name: 'bash', match: 'reviewed-command' }, action: 'deny', prepare: { kind: 'spawn', prompt: 'review-prompt' } },
     ]
     const steps = [
       ['bash', { command: 'echo "failed [exit code: 1]. Full formatted result stored at: nowhere"', description: 'only mentions a failure' }],
@@ -234,6 +234,10 @@ try {
       ['write', { file_path: 'a.md', content: 'one' }],
       ['read', { file_path: 'a.md' }],
       ['write', { file_path: 'a.md', content: 'two' }],
+      ['bash', { command: 'seq 1 2600 | sed "s/^/line /" > long.txt; yes "$(printf \'"%.0s\' $(seq 1 200))" | head -200 > quotes.txt; mkdir locked; chmod 555 locked', description: 'make files' }],
+      ['grep', { pattern: 'line', path: 'long.txt' }],
+      ['grep', { pattern: '"', path: 'quotes.txt' }],
+      ['apply_patch', { input: '*** Begin Patch\n*** Add File: added.txt\n+one\n*** Add File: locked/refused.txt\n+two\n*** End Patch' }],
       ['bash', { command: 'sleep 0.2; exit 4', description: 'background', run_in_background: true }],
       ['job_output', { wait: true }],
       ['subagent', { description: 'child', prompt: 'child-prompt' }],
@@ -250,7 +254,10 @@ try {
         const steps = ${JSON.stringify(steps)}
         const count = new Map()
         let root, job
-        ctx.on('tools/result', (exec, result) => { job = result.value?.jobId ?? job })
+        ctx.on('tools/result', (exec, result) => {
+          job = result.value?.jobId ?? job
+          appendFileSync(${JSON.stringify(join(tmp5, 'results5.jsonl'))}, JSON.stringify({ name: exec.name, args: exec.arguments, isError: result.isError, meta: result.meta && { truncated: result.meta.truncated, stopped: result.meta.stopped }, text: result.content.map((block) => block.text ?? '').join('') }) + '\\n')
+        })
         ctx.on('llm/stream', (options) => (async function* () {
           const id = String(options.sessionId)
           let call
@@ -258,9 +265,13 @@ try {
             root ??= id
             const n = count.get(id) ?? 0
             count.set(id, n + 1)
-            call = id === root ? steps[n] : n === 0 ? ['bash', { command: 'echo gated-command', description: 'child call' }] : undefined
+            const reviewer = options.tools?.some((tool) => tool.name === 'structured_output')
+            const inChild = ['echo gated-command', 'echo reviewed-command > ran.txt'][n]
+            call = id === root ? steps[n]
+              : reviewer ? n === 0 ? ['bash', { command: 'echo reviewed-command by the reviewer', description: 'look' }] : ['structured_output', { text: 'TEXT: review-marker' }]
+                : inChild ? ['bash', { command: inChild, description: 'child call' }] : undefined
             if (call?.[0] === 'job_output') call = [call[0], { ...call[1], job_id: job }]
-            appendFileSync(${JSON.stringify(join(tmp5, 'requests5.jsonl'))}, JSON.stringify({ root: id === root, n, messages: options.messages }) + '\\n')
+            appendFileSync(${JSON.stringify(join(tmp5, 'requests5.jsonl'))}, JSON.stringify({ root: id === root, reviewer, n, messages: options.messages }) + '\\n')
           }
           const block = call ? { type: 'tool-call', id: 'o' + id.slice(0, 4) + count.get(id), name: call[0], arguments: JSON.stringify(call[1]) } : { type: 'text', text: 'done' }
           yield { type: 'block-start', index: 0, blockType: block.type }
@@ -280,13 +291,25 @@ try {
     execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch5, '--json', 'outcomes fixture'], { ...opts, env: { ...env, DSH_HOME: tmp5 }, cwd: tmp5, timeout: 60000 })
     const requests5 = readFileSync(join(tmp5, 'requests5.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
     const last = requests5.filter(r => r.root).at(-1).messages
-    const seen = JSON.stringify(last).match(/outcome-[a-z]+(?: (?:bash|glob|write|job_output|read))?/g)
+    const seen = JSON.stringify(last).match(/outcome-[a-z]+(?: (?:bash|glob|grep|write|job_output|read|apply_patch))?/g)
     assert.deepEqual(seen, [
-      'outcome-failed bash', 'outcome-partial bash', 'outcome-spilled', 'outcome-empty glob', 'outcome-overwrote write', 'outcome-failed job_output',
+      'outcome-failed bash', 'outcome-partial bash', 'outcome-spilled', 'outcome-empty glob', 'outcome-overwrote write',
+      'outcome-partial grep', 'outcome-spilled', 'outcome-failed apply_patch', 'outcome-failed job_output',
     ], 'each outcome is noted once, and output that only mentions one is not')
-    const child = requests5.filter(r => !r.root)
+    const results5 = readFileSync(join(tmp5, 'results5.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    const cut = results5.find((r) => r.name === 'grep' && r.args.path === 'quotes.txt')
+    assert.equal(cut.meta.truncated, true, 'DSH cut the search card')
+    assert.match(cut.text, /^Found 200 matches/, 'and still gave the model every match, so there is nothing to note')
+    const patch = results5.find((r) => r.name === 'apply_patch')
+    assert.deepEqual([patch.isError, patch.meta.stopped], [false, true], 'a patch that stops partway is a normal result to DSH')
+
+    const child = requests5.filter(r => !r.root && !r.reviewer)
     assert.ok(child.length >= 2, 'the subagent ran')
     assert.match(JSON.stringify(child.at(-1).messages), /gate-marker/, 'the subagent met the gate of its session')
+    assert.match(JSON.stringify(child.at(-1).messages), /review-marker/, 'a gate that asks a reviewer holds in the subagent too')
+    assert.equal(existsSync(join(tmp5, 'ran.txt')), false, 'the refused command never ran')
+    assert.equal(results5.filter((r) => r.args?.command === 'echo reviewed-command by the reviewer').every((r) => r.isError === false), true, 'the reviewer itself is not reviewed')
+    assert.equal(requests5.filter((r) => r.reviewer && r.n === 0).length, 1, 'one review, one reviewer')
     assert.doesNotMatch(JSON.stringify(child.at(-1).messages), /outcome-failed/, 'the subagent got no reminders')
     console.log('PASS: tool outcomes come from DSH facts; session gates hold inside a subagent')
   } finally {
@@ -427,6 +450,10 @@ try {
             block = { type: 'tool-call', id: 's3', name: 'automated_settings', arguments: JSON.stringify({ action: 'set', key: 'maxAutoTurns', value: 5 }) }
           } else if (isMain && mainStep === 4) {
             block = { type: 'tool-call', id: 's4', name: 'read', arguments: JSON.stringify({ file_path: 'secret.pem' }) }
+          } else if (isMain && mainStep === 5) {
+            block = { type: 'tool-call', id: 's5', name: 'automated_settings', arguments: JSON.stringify({ action: 'disable', id: 'op-check' }) }
+          } else if (isMain && mainStep === 6) {
+            block = { type: 'tool-call', id: 's6', name: 'automated_settings', arguments: JSON.stringify({ action: 'reset' }) }
           } else {
             block = { type: 'text', text: 'tool-pass-done' }
           }
@@ -442,13 +469,13 @@ try {
     const patch3 = join(tmp3, 'overlay3.yml')
     writeFileSync(patch3, JSON.stringify([{
       insert: [
-        { id: 'automated-instructions', name: join(here, '../index.js'), config: { rules: [], agentTool: true, logFirings: false } },
+        { id: 'automated-instructions', name: join(here, '../index.js'), config: { rules: [{ id: 'op-check', trigger: { kind: 'manual' }, action: 'guide', prepare: { kind: 'command', run: 'true' } }], agentTool: true, logFirings: false } },
         { id: 'local-tool-fixture', name: fixture3, config: {} },
       ],
     }]))
     execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch3, '--json', 'tool flight fixture'], opts3)
     const main3 = readFileSync(join(tmp3, 'requests3.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
-    assert.equal(main3.length, 5, '5 steps: apply_pack, list, readonly profile set, blocked read, final text')
+    assert.equal(main3.length, 7, '7 steps: apply_pack, list, readonly profile set, blocked read, disable, refused reset, final text')
     // Step 2 sees successful apply_pack result (not self-blocked!) with session scope and skipped ask note.
     const step2Text = JSON.stringify(main3[1].messages.at(-1))
     assert.ok(step2Text.includes('apply_pack [session]: wrote rules'), 'apply_pack succeeded in session scope without self-blocking')
@@ -463,7 +490,10 @@ try {
     // Step 5 sees read(secret.pem) BLOCKED by the live session-scoped pack rule.
     const step5Text = JSON.stringify(main3[4].messages.at(-1))
     assert.ok(step5Text.includes('Blocked read output containing private key material'), 'session-scoped tool-post block enforced on ordinary tools')
-    // Byte-for-byte Prefix KV Cache preserved across all 5 steps.
+    // The agent may switch a command rule off, but a reset cannot switch it back on.
+    assert.match(JSON.stringify(main3[5].messages.at(-1)), /disable \[session\]: wrote rules/)
+    assert.match(JSON.stringify(main3[6].messages.at(-1)), /A reset would bring back/)
+    // Byte-for-byte Prefix KV Cache preserved across all steps.
     for (let i = 1; i < main3.length; i++) {
       assert.deepEqual(main3[i].system, main3[i - 1].system, 'tool-pass system prefix preserved')
       assert.deepEqual(main3[i].tools, main3[i - 1].tools, 'tool-pass tools prefix preserved')

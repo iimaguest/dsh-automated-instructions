@@ -232,6 +232,31 @@ test('a first-save rule fires for the first matching file of each turn', () => {
   assert.throws(() => normalizeRule({ ...first, trigger: { kind: 'file', first: 'yes' } }), /trigger\.first/)
 })
 
+test('saves inside a program count; a read-only view with the editor tool does not', () => {
+  const rule = normalizeRule({ id: 'f', trigger: { kind: 'file', prefix: 'src/' }, prepare: { kind: 'template', template: 't' } })
+  const state = createState()
+  let seq = 0
+  const next = (type, data) => {
+    const event = at(seq += 1, type, data)
+    applyEvent(state, event)
+    return dueOccurrence(state, rule, event)
+  }
+  next('turn/start', { turn: 1 })
+  const nested = (subCallId, name, extra) => next('tool/ptc-dispatch', { rootCallId: 'p', parentCallId: 'p', subCallId, name, arguments: {}, isError: false, content: [], ...extra })
+  assert.equal(nested('p:1', 'write', { meta: { path: 'src/a.js' } }), 'file:p:1')
+  assert.equal(nested('p:2', 'edit', { isError: true, meta: { path: 'src/a.js' } }), null, 'refused')
+  assert.equal(nested('p:3', 'read', { meta: { path: 'src/a.js' } }), null)
+  const editor = (callId, args, extra) => {
+    next('tool/call', { name: 'str_replace_editor', callId, arguments: JSON.stringify(args) })
+    return next('tool/result', { message: { toolCallId: callId, content: [], ...extra } })
+  }
+  assert.equal(editor('v', { command: 'view', path: 'src/b.js' }), null)
+  assert.equal(editor('r', { command: 'str_replace', path: 'src/b.js' }, { isError: true }), null)
+  assert.equal(editor('c', { command: 'create', path: 'src/c.js' }), 'file:c')
+  assert.equal(nested('p:4', 'str_replace_editor', { arguments: { command: 'insert', path: 'src/d.js' } }), 'file:p:4')
+  assert.deepEqual(state.turnSaves.map((save) => save.paths), [['src/a.js'], ['src/c.js'], ['src/d.js']])
+})
+
 test('tool outcomes come from structured results, never from the output text', () => {
   const shell = (value) => ({ name: 'bash', value: { kind: 'foreground', exitCode: 0, signal: null, timedOut: false, stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false }, ...value } })
   const read = (args, count, totalLines, offset = 1) => ({ name: 'read', args, value: { offset, totalLines, lines: Array.from({ length: count }, (_, i) => ({ number: offset + i, text: '' })) } })
@@ -240,11 +265,12 @@ test('tool outcomes come from structured results, never from the output text', (
       shell({ exitCode: 1 }), shell({ exitCode: null, signal: 'SIGKILL' }), shell({ exitCode: null, timedOut: true }),
       { ...shell({ exitCode: 2 }), name: 'pwsh' }, { name: 'web_fetch', isError: true },
       { name: 'job_output', job: { status: 'completed', exitCode: 3 } }, { name: 'job_output', job: { status: 'failed' } },
+      { name: 'apply_patch', value: { cancelled: false, operations: [{}] }, meta: { diffs: [], stopped: true } },
     ],
     partial: [
       shell({ stdout: { text: '', truncated: true } }), shell({ stderr: { text: '', truncated: true } }),
       read({}, 2000, 2600), read({ limit: 500 }, 300, 900), read({ offset: 50 }, 10, 900, 50),
-      { name: 'grep', value: { matches: [{}] }, meta: { truncated: true } }, { name: 'glob', value: { paths: ['a'], incomplete: '' } },
+      { name: 'grep', value: { matches: [{}], incomplete: 'a: denied' } }, { name: 'glob', value: { paths: ['a'], incomplete: '' } },
       { name: 'web_fetch', value: {}, meta: { truncated: true } }, { name: 'any_tool', withheld: true },
     ],
     empty: [{ name: 'grep', value: { matches: [] } }, { name: 'glob', value: { paths: [] } }],
@@ -253,6 +279,10 @@ test('tool outcomes come from structured results, never from the output text', (
   const none = [
     shell({ stdout: { text: 'Error: failed [exit code: 1] No matches found (Output capped.', truncated: false } }),
     { name: 'bash', value: { kind: 'background', jobId: 'j' } }, { name: 'grep', value: { matches: [{}] }, meta: { truncated: false } },
+    // DSH cut the card a person sees; the model still got every match.
+    { name: 'grep', value: { matches: [{}] }, meta: { truncated: true, total: 1 } },
+    { name: 'apply_patch', value: { operations: [] }, meta: { diffs: [], stopped: false } },
+    shell({ exitCode: 143, stopped: 'stopped by the user' }), { name: 'job_output', job: { status: 'killed', exitCode: 143 } },
     { name: 'job_output', job: { status: 'running' } }, { name: 'job_output', job: { status: 'killed' } }, { name: 'job_output', job: { status: 'completed', exitCode: 0 } },
     read({}, 40, 40), read({ limit: 10 }, 10, 900), { name: 'write', value: { operation: 'create' } },
     { name: 'mcp_tool', value: { exitCode: 7, matches: [], operation: 'update' } }, { name: 'bash', value: undefined }, { name: 'read', value: 'text' },
@@ -267,6 +297,9 @@ test('tool outcomes come from structured results, never from the output text', (
   assert.equal(triggerLabel(rule({}).trigger), 'When any tool fails')
   assert.equal(triggerLabel(rule({ outcome: 'partial', name: 'bash' }).trigger), 'When bash returns only part of its output')
   assert.throws(() => rule({ outcome: 'broken' }), /trigger\.outcome/)
+  assert.throws(() => rule({ outcome: 'empty', name: 'bash' }), /must be grep or glob/, 'a rule that could never fire is refused')
+  assert.throws(() => rule({ outcome: 'overwrote', name: 'edit' }), /must be write/)
+  assert.equal(rule({ outcome: 'overwrote', name: 'write' }).trigger.name, 'write')
   assert.throws(() => rule({ name: ' ' }), /trigger\.name/)
 })
 

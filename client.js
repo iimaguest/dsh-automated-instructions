@@ -55,7 +55,7 @@ window.__ModuleLoader__.load({
     }
     case 'silent-tools': return `After every ${t.every ?? 5} silent tool ${(t.every ?? 5) === 1 ? 'step' : 'steps'}`
     case 'single-tools': return `After every ${t.every ?? 5} steps in a row with one tool call each`
-    case 'spill': return 'When a tool result is saved to a file'
+    case 'spill': return 'When a tool result is shortened'
     case 'file': {
       const where = t.prefix ? ` under ${t.prefix}` : ''
       return t.first ? `When a turn saves its first file${where}` : `When a file${where} is saved`
@@ -463,13 +463,13 @@ window.__ModuleLoader__.load({
         params: [{ key: 'every', kind: 'number', label: 'Every', unit: 'such steps', min: 1, max: 10000, def: 5 }],
       },
       {
-        value: 'spill', group: 'Tools and files', label: 'When a tool result is saved to a file',
-        hint: 'Runs when a result is too long to show and is written to disk instead.',
+        value: 'spill', group: 'Tools and files', label: 'When a tool result is shortened',
+        hint: 'Runs when the agent gets less than the tool returned, for example because DSH saved a long result to a file.',
         params: [],
       },
       {
         value: 'file', group: 'Tools and files', label: 'When a file is saved',
-        hint: 'Matches supported file tool results, not shell changes. Prefix filters require a reported path.',
+        hint: 'Counts files saved with a file tool, also from inside a program. Changes a shell command makes are not seen. Prefix filters require a reported path.',
         params: [
           { key: 'prefix', kind: 'text', label: 'Only files under', placeholder: 'any folder', def: '' },
           { key: 'first', kind: 'boolean', label: 'Only the first one in a turn', def: false },
@@ -754,6 +754,10 @@ window.__ModuleLoader__.load({
         return 'For the whole session needs Keep in context and a fixed text.'
       }
       if (trigger.kind === 'tool' && !(trigger.name ?? '').trim()) return 'Name the tool to watch.'
+      const only = trigger.kind === 'tool-result' && { empty: ['grep', 'glob'], overwrote: ['write'] }[trigger.outcome]
+      if (only && trigger.name && !only.includes(trigger.name)) {
+        return `Only ${only.join(' and ')} can have this outcome. Clear the tool name or choose another outcome.`
+      }
       if (trigger.kind === 'subagent' && ['spawn', 'fork'].includes(rule.prepare?.kind)) {
         return 'Use a template or model call here. A child reviewer would trigger its own rule.'
       }

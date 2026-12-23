@@ -106,7 +106,7 @@ occurrence fires once per session.
 | `step-tools` | `atLeast` or `atMost` | either configured threshold matches | `step:<n>:tools` |
 | `silent-tools` | `every` (default 5) | consecutive tool-calling steps with no visible text hit a multiple | `silent-tools:<step>` |
 | `single-tools` | `every` (default 5) | consecutive steps with exactly one tool call hit a multiple | `single-tools:<step>` |
-| `spill` | — | DSH shortened a tool result and saved the whole of it to a file | `spill:<callId>` |
+| `spill` | — | the agent gets less than the tool returned, for example because DSH saved a long result to a file | `spill:<callId>` |
 | `file` | `prefix?`, `first?` | a file tool writes a path under `prefix`; with `first`, only the first such save of each turn | `file:<callId>` |
 | `approval` | `on: 'asked' \| 'denied'` | the approval event happens | `approval:<seq>` |
 | `retry` | — | an `llm/retry` is committed | `retry:<seq>` |
@@ -126,19 +126,25 @@ Notes:
 
   | outcome | what DSH reported |
   | --- | --- |
-  | `failed` | an error result; a `bash` or `pwsh` command with a non-zero exit code, a kill signal or a timeout; a `job_output` call on a background job that failed or exited non-zero |
-  | `partial` | the model's copy lacks some of what the tool returned; `bash`/`pwsh` truncated a stream; `grep`, `glob` or `web_fetch` set its truncation flag, or a search could not read every path; `read` stopped before the end of the file without being asked for that many lines |
+  | `failed` | an error result; a `bash` or `pwsh` command with a non-zero exit code, a kill signal or a timeout; an `apply_patch` that stopped partway; a `job_output` call on a background job that failed or exited non-zero |
+  | `partial` | the model's copy lacks some of what the tool returned, as when DSH saved a long result or a capped search to a file; `bash`/`pwsh` truncated a stream; `web_fetch` cut the page; `grep` or `glob` could not read every path; `read` stopped before the end of the file without being asked for that many lines |
   | `empty` | `grep` or `glob` returned no match |
   | `overwrote` | `write` replaced an existing file |
 
   Any other tool only ever counts as `failed` (its error flag) or `partial` (its
-  output was shortened). A non-zero exit is a fact, not a verdict: `grep` in a
-  shell exits 1 when nothing matches, so word the note accordingly.
+  output was shortened). Two cases DSH does not report as facts are left out:
+  `web_search` flags nearly every page of results, and the optional persistent
+  shell returns plain text without an exit code. A non-zero exit is a fact, not a
+  verdict: `grep` in a shell exits 1 when nothing matches, so word the note
+  accordingly. A command that somebody stopped did not fail.
 - A `tool-result` rule fires after DSH has settled what the model receives, so it
   also sees calls that DSH's timeout policy ended. It cannot change the result;
-  use `tool-post` for that. Calls nested in a program, and calls you stopped, are
-  ignored. Within its cooldown a firing is dropped, not delivered later, because
-  the remark is about that one call.
+  use `tool-post` for that. Calls you stopped are ignored. So are calls a
+  `run_code` program makes, whose results go to the program, except that a file
+  one replaces counts as `overwrote`. Within its cooldown a firing is dropped, not
+  delivered later, because the remark is about that one call.
+- `file` counts what file tools save, also from inside a program. DSH does not
+  report files that a shell command changes, so those are not seen.
 - `tool-post` with `onlyErrors` uses the same definition of a failed call, but
   runs earlier: a capped search does not yet name its saved file, and an
   oversized result is not yet shortened.
@@ -157,7 +163,6 @@ Notes:
   `silent-tools`.
 - `turn-stopping` with `afterEdits` fires only when a file tool saved something
   since the rule last ran in this turn, so an unchanged failure is not repeated.
-  Shell edits are not file-tool events.
 - `always` puts its text in DSH's runtime context. DSH sends that context again
   after a compaction, and nothing is repeated while it is unchanged. The first
   request waits for the session's rules to load.
@@ -246,15 +251,17 @@ prepare:
 Runs one command through DSH's shell service (`ctx.shell`), in the session's
 working directory and under the session's sandbox policy. The exit status is the
 verdict. Exit code 0 delivers nothing. A non-zero exit code, a kill signal or a
-timeout delivers that fact, the last 4,000 bytes of each output stream, and the
-path DSH saved a longer output to.
+timeout delivers that fact and the last 4,000 bytes of each output stream, with
+the path of the whole stream when that is longer. With `stand`, a run that passes
+takes the text of the last failure out of context.
 
 The command runs exactly as written. Placeholders are not filled, because text
 from the conversation would then run as code. It is not one of the agent's tool
 calls, so approvals and `tool-pre` rules do not apply to it; for that reason the
 `automated_settings` tool cannot create, change or enable such a rule. With
 `tool-pre` and `deny`, a failing command refuses the call and its output is the
-reason.
+reason. A session whose commands run on another host is not checked, because the
+command would run on this one.
 
 ### `prefix`
 
@@ -336,8 +343,9 @@ prepare:
   timeoutMs: 120000
 ```
 
-Calls `subagents.startActivation` with `maxDepth: 1`, `delivery: 'caller'`, and
-an output schema `{ text: string }`. A fork seeds from the source session; a
+Calls `subagents.startActivation` with `delivery: 'caller'` and an output schema
+`{ text: string }`. The reviewer takes one of DSH's active-subagent slots; when
+none is free it cannot start, and the rule fails open. A fork seeds from the source session; a
 spawn starts empty. The activation result is read as `structured.text`, falling
 back to the output blocks. Both `spawn` and `fork` also accept an optional
 `tools` policy (`'inherit' | 'none' | 'readonly' | { allow?, deny? }`), enforced
@@ -392,15 +400,6 @@ unless it already is a system reminder.
 - `start: hard` — delivery uses `agent.steer`, which may wake an idle agent.
 - `start: soft` — delivery uses `agent.inject`, which never wakes.
 
-### Trial
-
-`trial: true` lets a rule run up to the point where it would act. Instead, the
-text goes where an `observe` rule's goes, and nothing reaches the agent: no
-message, no standing text, no compaction, and a gate lets the call through. The
-cooldown applies as usual. Model calls and commands still run, since their answer
-decides whether the rule would have acted. `/automated trials` counts the results
-per rule across sessions, from the firing log.
-
 `text: soft` lets the plugin add the coalescing line from §6. `text: hard`
 delivers the author's text unmodified.
 
@@ -421,6 +420,16 @@ or model call. `maxAutoTurns` counts requests made while idle, not all resulting
 steps or API calls.
 
 There is no maximum firing count. Coalescing, not a counter, is the rate limit.
+
+### Trial
+
+`trial: true` lets a rule run up to the point where it would act. Instead, the
+text goes where an `observe` rule's goes, and nothing reaches the agent: no
+message, no standing text, no compaction, and a gate lets the call through.
+Putting an active rule on trial also takes back what it had standing, waiting or
+running. The cooldown applies as usual. Model calls and commands still run, since
+their answer decides whether the rule would have acted. `/automated trials`
+counts the results per rule across sessions, from the firing log.
 
 ## 6. Coalescing
 
@@ -536,7 +545,11 @@ standing values and silent reviewer cooldowns are not recovered from the log.
   with the delegation. It does run the **hard gates** (`deny`, `ask`, `block`)
   of the session that delegated to it, session decisions included, or the
   configured defaults once that session is gone. DSH pins subagent approvals to
-  `never`, so an `ask` gate denies there, and its reason says so.
+  `never`, so an `ask` gate denies there, and its reason says so. In such a gate
+  the tool placeholders describe the subagent's call and all others describe the
+  session that delegated, so a reviewer still reads what the user asked for. A
+  reviewer started by a `spawn` or `fork` rule meets every gate except those that
+  would start another reviewer, which would never end.
 - The fold is per session and rebuilt from the log; there is no cross-session
   state and no plugin-side store.
 
@@ -759,7 +772,8 @@ mitigations so an agent cannot trip itself or disturb the operator:
   and notes any skipped `ask` rules for the operator.
 - **Operator-only commands (`AUTOMATED_SETTINGS_OPERATOR_ONLY`):** the model
   cannot create, change or enable a rule with a `command` preparer. It may rename,
-  disable or remove one.
+  disable or remove one. `reset` is refused while it would bring back a command or
+  `ask` rule that is changed or switched off now.
 - **Provable deadlocks (`AUTOMATED_SETTINGS_STALEMATE`):** refuses unconditional
   static `tool-pre` `deny` / `tool-post` `block`, `post-compaction` + `prefix`,
   static `steps: 1` + `every_steps: 1` + `guide`/`steer`, and `maxAutoTurns: 0`

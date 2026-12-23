@@ -1551,6 +1551,15 @@ test('the editor offers standing text, commands and trials without mixing up wha
   await act(() => radio('guide').props.onChange())
   assert.match(textOf(tree), /needs Keep in context and a fixed text/)
 
+  // An outcome only some tools can have needs one of them, or none.
+  await act(() => field('when').props.onChange({ target: { value: 'tool-result' } }))
+  const inputNamed = (label) => find(tree, (node) => node.props?.['aria-label'] === label)
+  await act(() => inputNamed('Outcome').props.onChange({ target: { value: 'empty' } }))
+  await act(() => inputNamed('Tool name').props.onChange({ target: { value: 'bash' } }))
+  assert.match(textOf(tree), /Only grep and glob can have this outcome/)
+  await act(() => inputNamed('Tool name').props.onChange({ target: { value: '' } }))
+  assert.doesNotMatch(textOf(tree), /can have this outcome/)
+
   // A message never turns into a command, nor a command into a message.
   await act(() => field('when').props.onChange({ target: { value: 'turn-stopping' } }))
   await act(() => check('Only if files were saved since the last time').props.onChange({ target: { checked: true } }))
