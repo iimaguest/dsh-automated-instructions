@@ -9,6 +9,11 @@ import { createConfig } from '../lib/host/config.js'
 import { PACKS } from '../lib/packs.js'
 import { conversation } from '../lib/conversation.js'
 
+// Observations and trials always go to the firing log, so give the tests one of their own.
+const testHome = mkdtempSync(join(tmpdir(), 'automated-tests-'))
+process.env.DSH_HOME = testHome
+process.on('exit', () => rmSync(testHome, { recursive: true, force: true }))
+
 const settle = async () => {
   for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
 }
