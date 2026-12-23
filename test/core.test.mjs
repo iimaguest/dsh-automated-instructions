@@ -979,3 +979,39 @@ test('normalizeRule validates turn-stop.maxAgeMinutes', () => {
   assert.throws(() => normalizeRule({ id: 'bad-str', trigger: { kind: 'turn-stop', maxAgeMinutes: '5' }, prepare: tmpl }))
   assert.throws(() => normalizeRule({ id: 'bad-hi', trigger: { kind: 'turn-stop', maxAgeMinutes: 99999 }, prepare: tmpl }))
 })
+
+test('single-tools counts steps in a row with exactly one call and starts over when the habit breaks', () => {
+  const rule = normalizeRule({ id: 'b', trigger: { kind: 'single-tools', every: 3 }, prepare: { kind: 'template', template: 't' } })
+  const state = createState()
+  let seq = 0
+  const step = (...names) => {
+    applyEvent(state, at(seq += 1, 'step/start', { turn: 1, step: seq }))
+    names.forEach((name, i) => applyEvent(state, at(seq += 1, 'tool/call', { name, callId: `${seq}-${i}` })))
+    const end = at(seq += 1, 'step/end', { turn: 1, step: seq })
+    applyEvent(state, end)
+    return dueOccurrence(state, rule, end) !== null
+  }
+  applyEvent(state, at(seq += 1, 'turn/start', { turn: 1 }))
+  assert.deepEqual([step('read'), step('grep'), step('bash')], [false, false, true])
+  assert.deepEqual([step('read'), step('read', 'grep'), step('read'), step('read')], [false, false, false, false], 'a batched step breaks the streak')
+  assert.equal(step('run_code'), false, 'a program makes its own calls inside')
+  assert.deepEqual([step('a'), step('b'), step('c')], [false, false, true])
+  applyEvent(state, at(seq += 1, 'turn/start', { turn: 2 }))
+  assert.equal(state.singleToolSteps, 0)
+  assert.equal(triggerLabel(rule.trigger), 'After every 3 steps in a row with one tool call each')
+})
+
+test('always, command and trial rules validate what they need', () => {
+  const rule = (patch) => normalizeRule({ id: 'r', trigger: { kind: 'steps' }, prepare: { kind: 'template', template: 't' }, ...patch })
+  assert.equal(rule({ trigger: { kind: 'always' }, action: 'stand' }).action.injection, 'soft')
+  assert.throws(() => rule({ trigger: { kind: 'always' }, action: 'guide' }), /needs action 'stand'/)
+  assert.throws(() => rule({ trigger: { kind: 'always' }, action: 'stand', prepare: { kind: 'detached', prompt: 'p' } }), /needs action 'stand'/)
+  assert.deepEqual(rule({ prepare: { kind: 'command', run: 'npm test', timeoutMs: 5000 } }).prepare, { kind: 'command', run: 'npm test', timeoutMs: 5000 })
+  assert.throws(() => rule({ prepare: { kind: 'command', run: ' ' } }), /prepare\.run/)
+  assert.throws(() => rule({ prepare: { kind: 'command', run: 'x', timeoutMs: 1 } }), /timeoutMs/)
+  assert.equal(rule({ trial: true }).trial, true)
+  assert.equal('trial' in rule({ trial: false }), false, 'a rule that acts looks the same as before')
+  assert.throws(() => rule({ trial: 'yes' }), /trial/)
+  assert.throws(() => rule({ trigger: { kind: 'turn-stopping', afterEdits: 1 } }), /afterEdits/)
+  assert.equal(triggerLabel({ kind: 'turn-stopping', afterEdits: true }), 'Before turn closes, if it saved files (max 1/turn)')
+})

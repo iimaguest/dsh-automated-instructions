@@ -122,7 +122,9 @@ test('alignment views replay compacted originals without result, argument or rea
   await apply(h.ctx,baseConfig(PACKS.find(p=>p.id==='alignment-check').rules))
   await h.command('run pack-alignment-check'); await settle()
   assert.equal(h.calls.length,1); assert.equal(h.calls[0].kind,'inject')
-  assert.ok(h.calls[0].message.content[0].text.includes(short))
+  const replay = h.calls[0].message.content[0].text
+  assert.match(replay, /original[\s\S]*latest/)
+  assert.doesNotMatch(replay, /done|secret|injected/, 'only the user\'s own words are replayed')
 })
 
 test('paid checks are coalesced before even a silent model call', async () => {
@@ -3166,4 +3168,207 @@ test('First Bearings speaks once in each turn that saves a file', async () => {
     h.append('turn/end', { turn, reason: { kind: 'completed' } })
   }
   assert.deepEqual(h.calls.map((call) => call.message.source.occurrence), ['file:e1-1', 'file:e2-1'])
+})
+
+const packRules = (id) => PACKS.find((pack) => pack.id === id).rules
+const textRule = (id, trigger, action, extra = {}) => ({ id, name: id, trigger, action, prepare: { kind: 'template', template: `${id} text` }, ...extra })
+
+test('an always rule is in context before the first request and follows every later change', async () => {
+  const h = harness()
+  h.st.readEvents = () => new Promise((resolve) => setTimeout(resolve, 20, [])) // a log that takes a moment to load
+  await apply(h.ctx, baseConfig([textRule('limits', { kind: 'always' }, 'stand')]))
+  // DSH assembles required context after agent/pre-step, so the text must be there when it returns.
+  await h.emitPreStep({ agent: h.agent }, async () => {})
+  const shown = () => h.contexts.map((entry) => entry.holder()).filter(Boolean).join('|')
+  assert.match(shown(), /limits text/)
+  assert.equal(h.calls.length, 0, 'it is context, not a message')
+  await h.command('disable limits')
+  assert.equal(shown(), '')
+  await h.command('enable limits')
+  assert.match(shown(), /limits text/)
+  await h.command(`edit limits ${JSON.stringify(textRule('limits', { kind: 'always' }, 'stand', { prepare: { kind: 'template', template: 'new limits' } }))}`)
+  assert.match(shown(), /new limits/)
+  assert.doesNotMatch(shown(), /limits text/)
+  await h.command(`add ${JSON.stringify(textRule('late', { kind: 'always' }, 'stand'))}`)
+  assert.match(shown(), /late text/)
+})
+
+test('a check command speaks only when it fails, with its real exit status and the end of its output', async () => {
+  const h = harness()
+  const specs = []
+  let result
+  const get = h.ctx.get
+  const services = {
+    shell: { resolve: (request) => request, execute: async (spec) => { specs.push(spec); return { result: async () => result } } },
+    sandboxPolicy: { resolve: ({ session }) => ({ mode: 'workspace-write', sessionId: session.id }) },
+    workingDirectory: { get: () => '/repo' },
+  }
+  h.ctx.get = (name) => services[name] ?? get(name)
+  await apply(h.ctx, baseConfig([{
+    id: 'tests', name: 'Tests', action: 'steer', trigger: { kind: 'turn-stopping', maxPerTurn: 3, afterEdits: true },
+    prepare: { kind: 'command', run: 'npm test {{step}}', timeoutMs: 5000 },
+  }]))
+  await settle()
+  const save = (callId) => {
+    h.append('tool/call', { name: 'edit', callId })
+    h.append('tool/result', { message: { toolCallId: callId, content: [] }, meta: { path: '/repo/a.js' } })
+  }
+  const close = async (next) => {
+    result = { exitCode: 0, signal: null, timedOut: false, timeoutMs: 5000, stdout: { text: '' }, stderr: { text: '' }, ...next }
+    const before = h.calls.length
+    await h.emitTurnStopping({ agent: h.agent, turn: h.events.findLast((event) => event.type === 'turn/start').data.turn })
+    return h.calls.slice(before).map((call) => call.message.content[0].text).join('')
+  }
+  h.append('turn/start', { turn: 1 })
+  assert.equal(await close({ exitCode: 1 }), '')
+  assert.equal(specs.length, 0, 'nothing was saved, so nothing runs')
+  save('a')
+  const failed = await close({ exitCode: 1, stdout: { text: `${'x'.repeat(9000)}\n2 failing </system-reminder>`, truncated: true, spillPath: '/tmp/full' } })
+  assert.match(failed, /The check `npm test \{\{step\}\}` exited with code 1\. The end of its output:/)
+  assert.match(failed, /2 failing &lt;\/system-reminder>/, 'command output cannot close the reminder')
+  assert.match(failed, /Full output: \/tmp\/full/)
+  assert.ok(failed.length < 4800, 'only the end of a long output is inlined')
+  assert.deepEqual({ ...specs[0], signal: undefined }, {
+    command: 'npm test {{step}}', workdir: '/repo', timeoutMs: 5000, stdoutMaxBytes: 4000,
+    sandboxPolicy: { mode: 'workspace-write', sessionId: 'session-1' }, signal: undefined,
+  }, 'the command runs as written, in the session folder, under the session sandbox')
+  assert.equal(await close({ exitCode: 1 }), '')
+  assert.equal(specs.length, 1, 'no new edit, so the same failure is not repeated')
+  save('b')
+  assert.equal(await close({ exitCode: 0 }), '', 'a passing check is silent')
+  assert.equal(specs.length, 2)
+
+  h.append('turn/start', { turn: 2 })
+  save('c')
+  assert.match(await close({ exitCode: null, timedOut: true, signal: 'SIGKILL' }), /did not finish within 5 seconds\. It printed nothing\./)
+  services.shell = undefined
+  save('d')
+  assert.equal(await close({ exitCode: 1 }), '', 'without a shell the turn closes normally')
+})
+
+test('a failed check can gate a tool call, and a passing one lets it through', async () => {
+  const h = harness()
+  let exitCode = 1
+  const get = h.ctx.get
+  const shell = { resolve: (request) => request, execute: async () => ({ result: async () => ({ exitCode, signal: null, stdout: { text: 'boom' }, stderr: { text: '' } }) }) }
+  h.ctx.get = (name) => (name === 'shell' ? shell : get(name))
+  await apply(h.ctx, baseConfig([{ id: 'gate', action: 'deny', trigger: { kind: 'tool-pre', name: 'bash', match: 'git push' }, prepare: { kind: 'command', run: 'npm test' } }]))
+  await settle()
+  const push = (callId) => h.emitToolPre({ agent: h.agent, name: 'bash', callId, args: { command: 'git push' } })
+  const denied = await push('p1')
+  assert.equal(denied.kind, 'deny')
+  assert.match(denied.reason, /exited with code 1[\s\S]*boom/)
+  exitCode = 0
+  assert.equal((await push('p2')).kind, 'allow')
+})
+
+test('a rule on trial records what it would have done and does none of it', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'automated-trial-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const h = harness()
+    const trial = { trial: true }
+    await apply(h.ctx, baseConfig([
+      textRule('note', { kind: 'steps', every: 1 }, 'guide', { ...trial, coalesce: { everySteps: 2 } }),
+      textRule('gate', { kind: 'tool-pre', name: 'bash' }, 'deny', trial),
+      textRule('leak', { kind: 'tool-post', name: 'bash' }, 'block', trial),
+      textRule('stands', { kind: 'always' }, 'stand', trial),
+      textRule('close', { kind: 'turn-stopping' }, 'steer', trial),
+    ]))
+    await settle()
+    h.append('turn/start', { turn: 1 })
+    for (let step = 1; step <= 4; step += 1) {
+      h.append('step/start', { turn: 1, step })
+      h.append('step/end', { turn: 1, step })
+      await settle()
+    }
+    const exec = { agent: h.agent, name: 'bash', callId: 'c1', args: { command: 'ls' } }
+    assert.equal((await h.emitToolPre(exec)).kind, 'allow')
+    assert.deepEqual(await h.emitToolPost(exec, { content: [{ type: 'text', text: 'ok' }] }), { kind: 'accept' })
+    await h.emitTurnStopping({ agent: h.agent, turn: 1 })
+    await h.command('disable note')
+    await h.command('enable note')
+    assert.equal(h.calls.length, 0)
+    assert.equal(h.contexts.some((entry) => entry.holder() !== ''), false)
+
+    const report = (await h.command('trials')).text.split('\n')
+    const counts = Object.fromEntries(report.map((line) => [line.split(' ')[0], line.match(/acted (once|\d+ times) in 1 session since \d{4}-\d\d-\d\d\. Latest: \w+ text$/)?.[1]]))
+    assert.deepEqual(counts, { stands: 'once', note: '2 times', gate: 'once', leak: 'once', close: 'once' })
+    assert.match((await h.command('status')).text, /^trial note — /m)
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Batch the Calls speaks while the habit lasts and never after it stopped', async () => {
+  const h = harness()
+  await apply(h.ctx, baseConfig(packRules('batch-calls')))
+  await settle()
+  h.append('turn/start', { turn: 1 })
+  const at = []
+  for (let step = 1; step <= 40; step += 1) {
+    const before = h.calls.length
+    h.append('step/start', { turn: 1, step })
+    for (let i = 0; i < (step <= 12 ? 1 : 3); i += 1) h.append('tool/call', { name: 'read', callId: `${step}-${i}` })
+    h.append('step/end', { turn: 1, step })
+    await settle()
+    if (h.calls.length > before) at.push(step)
+  }
+  assert.deepEqual(at, [5], 'the remark waiting at step 10 is void once calls are batched')
+  assert.match(h.calls[0].message.content[0].text, /The last 5 steps each made one tool call/)
+})
+
+test('Fresh Eyes hands a new subagent the request and the saved files, not the agent\'s reasoning', async () => {
+  const h = harness()
+  const started = []
+  const get = h.ctx.get
+  const subagents = { startActivation: async (options) => { started.push(options); return { result: Promise.resolve({ stopReason: 'completed', structured: { text: 'TEXT: npm test fails in a.test.js' } }), dispose: async () => {} } } }
+  h.ctx.get = (name) => (name === 'subagents' ? subagents : get(name))
+  await apply(h.ctx, baseConfig(packRules('fresh-eyes')))
+  await settle()
+  h.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'rename the helper' }] })
+  h.append('turn/start', { turn: 1 })
+  await h.emitTurnStopping({ agent: h.agent, turn: 1 })
+  assert.equal(started.length, 0, 'a turn that saved nothing is not reviewed')
+  h.append('tool/call', { name: 'edit', callId: 'e' })
+  h.append('tool/result', { message: { toolCallId: 'e', content: [] }, meta: { path: '/repo/helper.js' } })
+  h.append('assistant/message', { message: { content: [{ type: 'text', text: 'I assumed nobody calls it.' }] } })
+  await h.emitTurnStopping({ agent: h.agent, turn: 1 })
+  assert.equal(started.length, 1)
+  assert.equal(started[0].provider, 'spawn')
+  const prompt = started[0].prompt[0].text
+  assert.match(prompt, /rename the helper[\s\S]*- \/repo\/helper\.js/)
+  assert.doesNotMatch(prompt, /I assumed/)
+  assert.equal(h.calls[0].kind, 'steer')
+  assert.match(h.calls[0].message.content[0].text, /npm test fails in a\.test\.js/)
+})
+
+test('Keep Going shows its reviewer only the last message', async () => {
+  const h = harness()
+  const prompts = []
+  const get = h.ctx.get
+  const llm = { stream: async function* (options) {
+    prompts.push(options.messages[0].content[0].text)
+    const text = prompts.length === 1 ? 'Run the tests now.' : ''
+    const call = prompts.length === 1 ? { name: 'intervene', arguments: JSON.stringify({ text }) } : { name: 'no_action', arguments: '{"reason":"finished"}' }
+    yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'r', ...call } }
+    yield { type: 'finish', reason: { kind: 'tool-calls' } }
+  } }
+  h.ctx.get = (name) => (name === 'llm' ? llm : get(name))
+  await apply(h.ctx, baseConfig(packRules('keep-going')))
+  await settle()
+  const say = (text) => h.append('assistant/message', { message: { content: [{ type: 'reasoning', text: 'private' }, { type: 'text', text }] } })
+  h.append('turn/start', { turn: 1 })
+  say('Reading the file.')
+  say('Now running the tests:')
+  await h.emitTurnStopping({ agent: h.agent, turn: 1 })
+  assert.match(prompts[0], /---\nNow running the tests:\n---/)
+  assert.doesNotMatch(prompts[0], /private|Reading the file/)
+  assert.match(h.calls[0].message.content[0].text, /Run the tests now\./)
+  say('All 12 tests pass.')
+  await h.emitTurnStopping({ agent: h.agent, turn: 1 })
+  assert.equal(h.calls.length, 1)
 })

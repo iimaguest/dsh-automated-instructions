@@ -8,7 +8,7 @@ model, and no model decides whether a trigger fired.
 
 ```text
 trigger (log event, live loop seam, or clock)
-  → prepare text (template, prefix, detached, pre-compaction, spawn/fork + optional toolset)
+  → prepare text (template, command, prefix, detached, pre-compaction, spawn/fork + optional toolset)
   → action (guide, steer, stand, compact, observe, or in-seam deny / ask / block)
 ```
 
@@ -23,11 +23,11 @@ own log. Switching a rule off from the dock records one readable line
 else; that line is what the rule list is rebuilt from after a restart or a
 fork.
 
-**0.4.0 · DSH ^0.3.0-rc.1** — [Pack catalog, costs and quick start](docs/START.md).
+**0.5.0 · DSH ^0.3.0-rc.1** — [Pack catalog, costs and quick start](docs/START.md).
 Open Plugins → Installed → Automated instructions → Configure. Choose a pack,
 Add to draft, review Default rules, then Save. Ask the agent to list the packs
 or call `automated_settings` with `packs`, `apply_pack` or `remove_pack`.
-All packs are opt-in. Modified copies are protected. `0` means unlimited wakes.
+All packs are opt-in, and any of them can run on trial first. Modified copies are protected. `0` means unlimited wakes.
 The independent host tool uses `host: 'independent'`; the composer reads the
 `automatedInstructions` projection. After editing the catalog, run
 `node sync-packs.mjs` and `npm test`.
@@ -436,6 +436,7 @@ client half at all.
 | command | effect |
 | --- | --- |
 | `/automated` or `/automated status` | one line per rule: on/off and status |
+| `/automated trials` | how often each rule on trial would have acted, across sessions |
 | `/automated dump` | the rule list as JSON, for debugging and scripts (the dock no longer uses it) |
 | `/automated enable <id>` | turn a rule on for this session |
 | `/automated disable <id>` | turn a rule off |

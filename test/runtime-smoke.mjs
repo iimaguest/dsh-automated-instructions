@@ -105,7 +105,7 @@ try {
   const additions=main[1].messages.slice(main[0].messages.length)
   const body = msg => msg.content.map(c=>c.text??'').join(' ')
   assert.ok(additions.some(m=>m.source?.kind==='runtime-context' && body(m).includes('standing-marker')))
-  for (const marker of ['pressure-marker','prefix-response','Review the accumulated diff']) {
+  for (const marker of ['pressure-marker','prefix-response','Run what you changed through the command']) {
     assert.equal(additions.filter(m=>m.source?.kind==='automated-instruction' && body(m).includes(marker)).length,1,marker)
   }
   console.log('PASS: real headless loop, write result, prompt pressure, appended context, prefix review, stop-only history')
@@ -291,6 +291,101 @@ try {
     console.log('PASS: tool outcomes come from DSH facts; session gates hold inside a subagent')
   } finally {
     rmSync(tmp5, { recursive: true, force: true })
+  }
+
+  // New packs pass: standing text reaches the first request and returns after a
+  // compaction, a failing command speaks with its real exit code and a passing one
+  // stays silent, and the Fresh Eyes reviewer starts without the agent's reasoning.
+  const tmp6 = mkdtempSync(join(root, 'dsh-automated-packs-'))
+  try {
+    const { PACKS } = await import(pathToFileURL(join(here, '../lib/packs.js')).href)
+    const rules6 = [
+      ...['hands-off', 'honest-exit', 'fresh-eyes', 'keep-going'].flatMap((id) => PACKS.find((pack) => pack.id === id).rules),
+      { id: 'check', name: 'Check', action: 'steer', trigger: { kind: 'turn-stopping', maxPerTurn: 3, afterEdits: true }, prepare: { kind: 'command', run: 'cat a.md; pwd; test "$(cat a.md)" = two' } },
+      { id: 'tidy', trigger: { kind: 'steps', every: 4 }, action: 'compact', prepare: { kind: 'template', template: 'compact now' } },
+    ]
+    const fixture6 = join(tmp6, 'fixture6.mjs')
+    writeFileSync(fixture6, `
+      import { appendFileSync } from 'node:fs'
+      import { createRequire } from 'node:module'
+      import { pathToFileURL } from 'node:url'
+      const load = createRequire(${JSON.stringify(join(install, 'package.json'))})
+      const { isAgentLoopRequest } = await import(pathToFileURL(load.resolve('@deepseek-ai/dsh-llm')).href)
+      export const inject = ['agents', 'llm']
+      export function apply(ctx) {
+        const count = new Map()
+        let root
+        const rootSteps = [
+          { call: ['write', { file_path: 'a.md', content: 'one' }], text: 'REASONING-MARKER I assume one is right.' },
+          { text: 'REASONING-MARKER done' },
+          { call: ['read', { file_path: 'a.md' }] },
+          { call: ['write', { file_path: 'a.md', content: 'two' }] },
+          { text: 'All fixed.' },
+        ]
+        ctx.on('llm/stream', (options) => (async function* () {
+          const id = String(options.sessionId)
+          const loop = isAgentLoopRequest(options)
+          const review = options.tools?.some((tool) => tool.name === 'no_action')
+          let step
+          if (loop) {
+            root ??= id
+            const n = count.get(id) ?? 0
+            count.set(id, n + 1)
+            step = id === root ? rootSteps[n] ?? { text: 'end' }
+              : n === 0 ? { call: ['bash', { command: 'cat a.md', description: 'run it' }] }
+                : { call: ['structured_output', { text: 'TEXT: a.md says one, the request said two' }] }
+          } else step = review ? { call: ['no_action', { reason: 'finished' }] } : { text: 'summary of earlier work' }
+          appendFileSync(${JSON.stringify(join(tmp6, 'requests6.jsonl'))}, JSON.stringify({
+            who: !loop ? review ? 'keep-going' : 'summary' : id === root ? 'root' : 'reviewer', tools: options.tools?.map((tool) => tool.name), messages: options.messages,
+          }) + '\\n')
+          const blocks = [
+            ...(step.text ? [{ type: 'text', text: step.text }] : []),
+            ...(step.call ? [{ type: 'tool-call', id: 'p' + id.slice(0, 4) + count.get(id), name: step.call[0], arguments: JSON.stringify(step.call[1]) }] : []),
+          ]
+          for (const [index, block] of blocks.entries()) {
+            yield { type: 'block-start', index, blockType: block.type }
+            yield block.type === 'text' ? { type: 'text-delta', index, text: block.text } : { type: 'tool-call-delta', index, id: block.id, name: block.name, argumentsDelta: block.arguments }
+            yield { type: 'block-end', index, block }
+          }
+          yield { type: 'usage', usage: { inputTokens: 500, outputTokens: 5, totalTokens: 505 } }
+          yield { type: 'finish', reason: { kind: step.call ? 'tool-calls' : 'stop' } }
+        })())
+      }`)
+    const patch6 = join(tmp6, 'overlay6.yml')
+    writeFileSync(patch6, JSON.stringify([{
+      insert: [
+        { id: 'automated-instructions', name: join(here, '../index.js'), config: { rules: rules6, agentTool: false, logFirings: true } },
+        { id: 'local-packs-fixture', name: fixture6, config: {} },
+      ],
+    }]))
+    execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch6, '--json', 'write two into a.md'], { ...opts, env: { ...env, DSH_HOME: tmp6 }, cwd: tmp6, timeout: 60000 })
+    const requests6 = readFileSync(join(tmp6, 'requests6.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    if (process.env.TRACE_TEST) for (const r of requests6) console.log(r.who, r.messages.map(m => m.source?.ruleId ?? m.source?.kind ?? m.role).join(','))
+    const by = (who) => requests6.filter((r) => r.who === who)
+    const said = (request) => JSON.stringify(request.messages)
+    const roots6 = by('root')
+    for (const marker of ['Do not refactor unrelated code', 'stopping is an acceptable result']) assert.ok(said(roots6[0]).includes(marker), `first request: ${marker}`)
+    assert.equal(roots6[2].messages.filter((m) => m.source?.kind === 'runtime-context').length, 1, 'standing text is not repeated at every step')
+
+    const feedback = roots6[2].messages.at(-1).content[0].text
+    assert.match(feedback, /exited with code 1\. The end of its output:\n\none/)
+    assert.ok(feedback.includes(tmp6), 'the check ran in the session folder')
+    assert.match(feedback, /a\.md says one, the request said two/)
+    assert.equal(roots6.slice(3).some((r) => r.messages.some((m) => m.source?.ruleId === 'check' && m.source.occurrence.endsWith(':2'))), false, 'a passing check is silent')
+
+    const reviewers = by('reviewer')
+    assert.deepEqual(reviewers[0].tools.toSorted(), ['bash', 'glob', 'grep', 'read', 'structured_output'])
+    assert.match(said(reviewers[0]), /write two into a\.md[\s\S]*a\.md/)
+    assert.doesNotMatch(said(reviewers[0]), /REASONING-MARKER|Do not refactor unrelated code/, 'the reviewer starts clean')
+    assert.match(said(by('keep-going')[0]), /REASONING-MARKER done/)
+    assert.doesNotMatch(said(by('keep-going')[0]), /I assume/)
+
+    const compacted = roots6.findIndex((r) => said(r).includes('summary of earlier work'))
+    assert.ok(compacted > 0, 'the conversation was compacted')
+    assert.ok(said(roots6[compacted]).includes('Do not refactor unrelated code'), 'standing text is restated after compaction')
+    console.log('PASS: standing text, command checks and fresh reviewers work in the live loop')
+  } finally {
+    rmSync(tmp6, { recursive: true, force: true })
   }
 
   // Third headless pass: verify live automated_settings in flight — control-plane

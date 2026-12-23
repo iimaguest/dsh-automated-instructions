@@ -1,4 +1,4 @@
-# Automated instructions · 0.4.0
+# Automated instructions · 0.5.0
 
 Open **Configure** under the plugin component. Choose a pack, preview its instruction, then **Add to draft**. Scroll to **Default rules**, adjust the cadence if needed and **Save**. These are profile defaults. The composer dock and `/automated` commands affect just the open conversation. A session override wins until `/automated reset`.
 
@@ -9,9 +9,9 @@ Only the built-in compaction reminder starts enabled. It restores bounded user t
 | Pack | When it asks for attention |
 | --- | --- |
 | Memory Guardian | After summarization, check for lost decisions |
-| Stay on Track | Every 12 steps, review scope |
+| Stay on Track | Every 12 steps, restate the limits of the task |
 | Finish What You Started | Every 19 steps, check deliverables |
-| Code Quality | Supported file-tool results, at most every 10 steps |
+| Code Quality | After file edits, at most every 10 steps: run what changed instead of re-reading it |
 | Independent Reviewer | Every 24 steps, send user and recent tool excerpts to a separate model request; costly |
 | Anti-Loop | Every 12 tool calls, check for repeated failures |
 | Token Saver | On crossing 64,000 reported prompt tokens |
@@ -20,19 +20,42 @@ Only the built-in compaction reminder starts enabled. It restores bounded user t
 | Autonomous Developer | Every 15 steps, verify an increment |
 | Strict Execution | Plan mode changes |
 | Final Auditor | Run manually from the dock before handoff |
-| Alignment Check | Manual verdict and one paragraph of guidance using the short conversation |
+| Alignment Check | Manual verdict and one paragraph of guidance, checked against all of your own messages |
 | Pre-Compaction Prep | Rising-edge reminder at 90% of DSH’s compaction threshold |
 | Post-Compaction Drift Check | Warm-cache pre-compaction prefix check 10 steps after compaction; costly |
 | Proactive Compaction | Detached check after a clean stop turn (≥60% threshold, ≥4 steps) triggering idle compaction; costly |
 | Explain Tool Steps | After 5 consecutive silent tool steps, remind the model to narrate progress alongside its next tool call |
-| Safety Guardrails | 5 zero-model tool-seam rules: `deny` `git push --force`, `ask` before `rm -rf` / `sudo ` / `git reset --hard`, and `block` private keys in tool output |
+| Safety Guardrails | Denies `git push --force`, asks before `rm -rf`, `sudo ` and `git reset --hard`, and blocks private keys in tool output. Matches exactly these spellings, so it catches slips, not a determined agent; `rm -fr` passes. Use the DSH sandbox for protection |
 | Verified Delivery Loop | 3 coordinated rules: a note when a call or command fails, batched edit verification, and a `turn-stopping` read-only `fork` verifier (`tools: readonly`) before closing multi-step turns; costly |
 | Long-Session Autopilot | 4 coordinated lifecycle rules: 85% `pre-compaction` prep, proactive idle `compact` at clean stops, warm-cache `post-compaction` drift check, and `max-tokens` continuation; costly |
 | Silent Audit Trail | 3 `observe`-only rules logging tool errors, compaction fidelity, and pre-close turn compliance off-surface with zero context cost; costly |
 | Partial View | DSH reports that output was cut short, or a `grep`/`glob` matched nothing: neither proves something is absent |
 | First Bearings | The first file a turn saves: name the assumption behind the edit and how it will be checked |
+| Fresh Eyes | Before a turn that saved files closes, a new subagent runs the result without having seen the agent's reasoning; costly |
+| Keep Going | Before a turn closes, a small model call checks whether the agent stopped right after announcing an action; costly |
+| Honest Exit | Always in context: stopping at a real blocker is acceptable, and what the report must contain |
+| Hands Off | Always in context: no unrelated refactoring, files or dependencies |
+| Straight Report | Always in context: the final message opens with what failed or was not checked |
+| Leave the Rest Alone | The `write` tool replaced a whole existing file: confirm that only the requested parts changed |
+| Batch the Calls | Five steps in a row with one tool call each: send independent calls together |
 
 Each pack installs one or more editable rules. Applying twice does not overwrite your edits. Removing a pack keeps modified rules; remove those individually. Prompt-based packs are advisory, while `tool-pre` (`deny`/`ask`) and `tool-post` (`block`) packs act as synchronous fail-open gates in DSH's tool waterfalls. Usage triggers need provider reporting.
+
+Every pack is off until you add it. Apart from Safety Guardrails, no pack searches a tool's output for wording. They act on what DSH reports: exit codes, truncation flags, match counts and saved files.
+
+## Try a pack first
+
+**Add on trial** installs a pack that records when it would have acted, and does nothing else. `/automated trials` then says how often that was, across sessions. Clear **On trial** in the rule's *More options* to let it act. A pack that calls a model still makes the call while on trial, because its answer decides whether it would have acted.
+
+## Run your own check
+
+A rule can run a command and speak only when it fails. The agent gets the exit code and the end of the real output; exit code 0 is silent.
+
+1. Add a rule. **When**: *Before a turn closes*, with *Only if files were saved since the last time*.
+2. **Then**: *Steer at next step*.
+3. **More options → Who writes the message**: *A command*. Type the command, for example `npm test`.
+
+With *Before a tool executes* and *Deny tool call*, the same command becomes a gate: `git push` is refused while the tests fail. The command runs in the session's folder under the session's sandbox. It is your command, not the agent's: the agent cannot create, change or enable one, and it does not pass through approvals. A rule in the profile runs in every project, so for one project add it from the composer dock instead.
 
 ## Conversation views
 

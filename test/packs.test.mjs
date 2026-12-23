@@ -67,3 +67,24 @@ test('headless overlay keeps profile editing off, requires opt-in for paid calls
   const compliance = PACKS.find(p => p.id === 'silent-audit-trail').rules.find(r => r.id === 'pack-audit-turn-compliance')
   assert.match(compliance.prepare.prompt, /\{\{extracts\}\}/)
 })
+
+test('nothing in the catalog is on by default, and packs do not guess from output text', () => {
+  const shipped = new Set(defaultRules().map(rule => rule.id))
+  for (const pack of PACKS) {
+    for (const rule of pack.rules) {
+      assert.equal(shipped.has(rule.id), false, `${rule.id} ships only in its pack`)
+      assert.notEqual(rule.prepare.kind, 'command', 'a pack never brings a command to run')
+      if (rule.trigger.match !== undefined) assert.equal(pack.id, 'safety-guardrails', `${rule.id} matches wording`)
+    }
+  }
+  const key = PACKS.find(p => p.id === 'safety-guardrails').rules.find(r => r.id === 'pack-safety-block-private-key').trigger.match
+  for (const type of ['', 'RSA ', 'EC ', 'DSA ', 'OPENSSH ', 'ENCRYPTED ']) assert.ok(`-----BEGIN ${type}PRIVATE KEY-----`.includes(key), type)
+  assert.equal('-----BEGIN PUBLIC KEY-----'.includes(key), false)
+})
+
+test('a pack added on trial is removed like an unedited one', () => {
+  const rules = planSettingsAction({ action: 'apply_pack', id: 'partial-view', trial: true }, { rules: [] }).values.rules
+  assert.deepEqual(rules.map(rule => rule.trial), [true, true])
+  rules[1].name = 'mine'
+  assert.deepEqual(planSettingsAction({ action: 'remove_pack', id: 'partial-view' }, { rules }).values.rules.map(rule => rule.name), ['mine'])
+})

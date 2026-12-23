@@ -25,6 +25,7 @@ import {
   normalizeManualRule,
   parseCommand,
   preparerLabel,
+  promptOf,
   textOfBlocks,
   toolOutcome,
   triggerLabel,
@@ -34,7 +35,7 @@ import { createProjectionDefinition } from './lib/projection.js'
 import { createConfig, readSettings } from './lib/host/config.js'
 import { installDelivery } from './lib/host/deliver.js'
 import { HarnessError, Schema, defineTool, z } from './lib/host/dsh.js'
-import { appendFiring } from './lib/host/firing-log.js'
+import { appendFiring, readTrials } from './lib/host/firing-log.js'
 import { installPreparers } from './lib/host/prepare.js'
 import { installRecords, occurrenceKey } from './lib/host/records.js'
 import { createSpill } from './lib/host/spill.js'
@@ -145,7 +146,7 @@ export async function apply(ctx, rawConfig) {
   }
 
   function ruleText(rule) {
-    return `${rule.enabled ? 'on' : 'off'} ${rule.name} — ${triggerLabel(rule.trigger)} → ${actionLabel(rule.action)}`
+    return `${rule.enabled ? rule.trial ? 'trial' : 'on' : 'off'} ${rule.name} — ${triggerLabel(rule.trigger)} → ${actionLabel(rule.action)}`
   }
 
   async function handleCommand(input) {
@@ -172,6 +173,11 @@ export async function apply(ctx, rawConfig) {
       case 'status':
       case 'list':
         return { kind: 'success', text: record.rules.map(ruleText).join('\n') || 'This session runs no rules.' }
+      case 'trials': {
+        const trials = await readTrials()
+        const line = ({ name: rule, count, sessions: seen, since, last }) => `${rule} would have acted ${count === 1 ? 'once' : `${count} times`} in ${seen} session${seen === 1 ? '' : 's'} since ${since.slice(0, 10)}. Latest: ${last.observation.replace(/\s+/g, ' ').slice(0, 160)}`
+        return { kind: 'success', text: trials.map(line).join('\n') || 'No rule on trial has come due yet.' }
+      }
       case 'enable':
       case 'disable': {
         const rule = findRule(record, op.target)
@@ -223,7 +229,7 @@ export async function apply(ctx, rawConfig) {
       default:
         return {
           kind: 'error',
-          text: 'Usage: /automated [status | enable <id> | disable <id> | remove <id> | run <id> | add <json> | edit <id> <json> | reset | dump]',
+          text: 'Usage: /automated [status | trials | enable <id> | disable <id> | remove <id> | run <id> | add <json> | edit <id> <json> | reset | dump]',
         }
     }
   }
@@ -273,6 +279,8 @@ export async function apply(ctx, rawConfig) {
       const prev = record.turnStoppingCounts.get(rule.id)
       const count = prev?.turn === turn ? prev.count : 0
       if (count >= maxPerTurn) continue
+      const saves = record.state.turnSaves.length
+      if (rule.trigger.afterEdits === true && saves <= (prev?.turn === turn ? prev.saves : 0)) continue
       const generatedStep = record.state.steps
       const last = Math.max(record.lastPrepared.get(rule.id) ?? -1, record.lastDelivered.get(rule.id) ?? -1)
       const decision = coalesceDecision(rule, generatedStep, last)
@@ -282,7 +290,7 @@ export async function apply(ctx, rawConfig) {
       const key = occurrenceKey(rule.id, occurrence)
       if (record.consumed.has(key)) continue
       record.consumed.add(key)
-      record.turnStoppingCounts.set(rule.id, { turn, count: nextCount })
+      record.turnStoppingCounts.set(rule.id, { turn, count: nextCount, saves })
       record.lastPrepared.set(rule.id, generatedStep)
       const firing = { occurrence, generatedStep, deliveredStep: generatedStep }
       const controller = new AbortController()
@@ -320,6 +328,8 @@ export async function apply(ctx, rawConfig) {
 
   ctx.on('agent/pre-step', async (payload, next) => {
     const record = host.recordForAgent(payload?.agent)
+    // The first request already carries the standing rules, so wait for them.
+    if (record?.seedPromise && !record.readyFlag) await record.seedPromise
     if (record && !record.skipped && record.compactQueue.length > 0 && !record.compacting && !payload?.signal?.aborted) {
       await host.drainCompaction(record, 'pre-step', payload.signal)
     }
@@ -420,7 +430,7 @@ export async function apply(ctx, rawConfig) {
       const key = occurrenceKey(rule.id, occurrence)
       if (!host.rememberSeamConsumed(record, key)) return 'skip'
       if (!isGate) record.lastPrepared.set(rule.id, generatedStep)
-      const rawTemplate = rule.prepare.kind === 'template' ? rule.prepare.template : rule.prepare.prompt
+      const rawTemplate = promptOf(rule.prepare)
       const firing = {
         occurrence,
         generatedStep,
@@ -555,7 +565,7 @@ export async function apply(ctx, rawConfig) {
       const key = occurrenceKey(rule.id, occurrence)
       if (!host.rememberSeamConsumed(record, key)) continue
       if (!isGate) record.lastPrepared.set(rule.id, generatedStep)
-      const rawTemplate = rule.prepare.kind === 'template' ? rule.prepare.template : rule.prepare.prompt
+      const rawTemplate = promptOf(rule.prepare)
       const firing = {
         occurrence,
         generatedStep,
@@ -666,7 +676,7 @@ export async function apply(ctx, rawConfig) {
       const due = kind === 'spill' ? withheld && textOfBlocks(content).includes(SPILL_NOTICE)
         : kind === 'tool-result' && (only === undefined || only === call.name) && toolOutcome(outcome, call)
       if (!due) continue
-      const text = rule.prepare.kind === 'template' ? rule.prepare.template : rule.prepare.prompt
+      const text = promptOf(rule.prepare)
       void host.fire(record, rule, kind === 'spill' ? `spill:${exec.callId}` : `tool-result:${outcome}:${exec.callId}`, {
         tool: {
           name: call.name,
@@ -938,7 +948,7 @@ export async function apply(ctx, rawConfig) {
       const rawDispose = commandsService.register({
         name: 'automated',
         description: 'Inspect or edit this session\'s automated instructions.',
-        input: { hint: 'status | enable <id> | disable <id> | remove <id> | run <id> | add <json> | edit <id> <json> | reset | dump' },
+        input: { hint: 'status | trials | enable <id> | disable <id> | remove <id> | run <id> | add <json> | edit <id> <json> | reset | dump' },
         // The input is recorded on purpose: `command/run` with its `args` is
         // the session's own record of what the operator decided here, which
         // is what the dock's read model and a restart both fold back.

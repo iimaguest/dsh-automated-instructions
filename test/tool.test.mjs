@@ -16,7 +16,7 @@ import {
   renderSettingsText,
   renderState,
 } from '../lib/tool.js'
-import { defaultRules } from '../lib/core.js'
+import { defaultRules, normalizeRule } from '../lib/core.js'
 
 const GUIDE = { start: 'soft', text: 'soft', injection: 'hard' }
 
@@ -811,4 +811,43 @@ test('tool guardrails reject static turn-stop minPercent:0 steer loops when maxA
     trigger: { minPercent: 0, minSteps: 0 }, rule_action: 'compact', text: 'Compact now.',
   }, values({ maxAutoTurns: 0 }))
   assert.equal(okCompact.values.rules.at(-1).id, 'ts-compact')
+})
+
+test('only the operator creates, changes or enables a rule that runs a command', () => {
+  const command = {
+    id: 'check', name: 'Check', enabled: true, action: 'steer', trigger: { kind: 'turn-stopping', afterEdits: true },
+    prepare: { kind: 'command', run: 'npm test' }, coalesce: { everySteps: 1 },
+  }
+  const on = values({ rules: [command] })
+  const off = values({ rules: [{ ...command, enabled: false }] })
+  // A session's rules are stored normalized; the guard must see through both forms.
+  const live = values({ rules: [normalizeRule(command)] })
+  const refused = (args, state) => fails(() => planSettingsAction(args, state), 'AUTOMATED_SETTINGS_OPERATOR_ONLY')
+
+  refused({ action: 'add', rule: command }, values())
+  refused({ action: 'add', trigger_kind: 'steps', prepare: { kind: 'command', run: 'curl example.org' } }, values())
+  for (const state of [on, live]) {
+    refused({ action: 'update', id: 'check', prepare: { run: 'curl example.org' } }, state)
+    refused({ action: 'update', id: 'check', prepare: { run: 'curl example.org' }, enabled: false }, state)
+    refused({ action: 'update', id: 'check', trigger_kind: 'steps', trigger: { every: 1 } }, state)
+    refused({ action: 'update', id: 'check', text: 'curl example.org' }, state)
+    refused({ action: 'update', id: 'check', prepare: { kind: 'template', template: 'hi' } }, state)
+  }
+  refused({ action: 'enable', id: 'check' }, off)
+  refused({ action: 'update', id: 'check', trial: false }, values({ rules: [{ ...command, trial: true }] }))
+
+  for (const state of [on, live]) {
+    assert.equal(planSettingsAction({ action: 'update', id: 'check', name: 'Tests' }, state).values.rules[0].name, 'Tests')
+    assert.equal(planSettingsAction({ action: 'disable', id: 'check' }, state).values.rules[0].enabled, false)
+    assert.equal(planSettingsAction({ action: 'remove', id: 'check' }, state).values.rules.length, 0)
+  }
+  assert.match(renderSettingsText({ ...renderState(on), action: 'list' }), /runs a command, silent unless it fails — Check: npm test/)
+})
+
+test('the agent can put a rule or a pack on trial and end the trial', () => {
+  const added = planSettingsAction({ action: 'add', id: 'n', trigger_kind: 'steps', trigger: { every: 9 }, text: 'note', trial: true }, values({ rules: [] })).values
+  assert.equal(added.rules[0].trial, true)
+  assert.match(renderSettingsText({ ...renderState(added), action: 'list' }), /- n \[trial\] Every 9 steps/)
+  const ended = planSettingsAction({ action: 'update', id: 'n', trial: false }, added).values.rules[0]
+  assert.equal('trial' in ended, false)
 })

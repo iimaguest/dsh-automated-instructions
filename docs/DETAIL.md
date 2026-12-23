@@ -9,7 +9,7 @@ The authoritative description of what `dsh-automated-instructions` does. The
 committed Session event  ─┐
 wall clock               ─┴→ trigger (pure, deterministic)
                                 → occurrence id
-                                → preparer (template | prefix | detached | pre-compaction | spawn | fork)
+                                → preparer (template | command | prefix | detached | pre-compaction | spawn | fork)
                                 → body
                                 → action (start / text / injection)
                                 → delivery
@@ -50,7 +50,7 @@ broken values): `rules` ≤ 1,000, `maxAutoTurns` 0–10,000 (`0` = unlimited),
 `turn-stopping.maxPerTurn` 1–100, `clock.everyMinutes` 0.5–43,200 (30s–30d),
 `active.everyMs` 1s–30d, `prepare.timeoutMs` 1s–1h (per-preparer defaults:
 30s on tool seams, 45s for `detached`/`prefix`, 60s for `pre-compaction`,
-120s for `spawn`/`fork`), `template`/`prompt` ≤ 256,000 chars,
+120s for `command`/`spawn`/`fork`), `template`/`prompt`/`run` ≤ 256,000 chars,
 `wrapper` ≤ 16,000 chars, and `match` ≤ 4,096 chars.
 
 ```ts
@@ -59,7 +59,8 @@ interface Rule {
   name?: string                  // default: id
   enabled?: boolean              // default true
   trigger: Trigger
-  prepare: TemplatePreparer | ModelPreparer
+  prepare: TemplatePreparer | CommandPreparer | ModelPreparer
+  trial?: boolean                // default false; record instead of acting (§5)
   action?: 'guide' | 'steer' | 'stand' | 'compact' | 'observe' | 'deny' | 'ask' | 'block' | ActionSwitches   // default 'guide'
   coalesce?: { everySteps?: number }                      // default 1 (immediate)
   wrapper?: string              // default: the built-in system-reminder wrapper
@@ -88,7 +89,7 @@ occurrence fires once per session.
 | `turns` | `every` (default 1) | a turn ends and the turn count is a multiple | `turn:<n>` |
 | `turn-reasons` | `reasons: [...]` | a turn ends for one of the kinds | `turn:<n>:<kind>` |
 | `turn-stop` | `minPercent` (default 60), `minSteps` (default 4), `maxAgeMinutes` (default 5) | a turn finishes cleanly (`completed`, `stop`) at `≥ minPercent`% of compaction threshold after `≥ minSteps` steps (compaction skips if KV cache age exceeds `maxAgeMinutes`) | `turn-stop:<n>` |
-| `turn-stopping` | `maxPerTurn` (default 1), `minSteps` (default 0) | awaited on `agent/turn-stopping` right before a turn closes; steering here continues the same turn (fail-open) | `turn-stopping:<turn>:<count>` |
+| `turn-stopping` | `maxPerTurn` (default 1), `minSteps` (default 0), `afterEdits?` | awaited on `agent/turn-stopping` right before a turn closes; steering here continues the same turn (fail-open) | `turn-stopping:<turn>:<count>` |
 | `active` | `everyMs` | active time crosses a multiple (sampled at step and turn boundaries) | `active:<n>` |
 | `clock` | `everyMinutes` or `at: 'HH:MM'` | the wall clock reaches the deadline | `wall:<iso>` |
 | `compaction` | — | a compaction ends cleanly after writing a summary | `compaction:<id>` |
@@ -104,6 +105,7 @@ occurrence fires once per session.
 | `tool-result` | `outcome` (default `failed`), `name?` | a finished call had that outcome, read on DSH's observe-only `tools/result` event | `tool-result:<outcome>:<callId>` |
 | `step-tools` | `atLeast` or `atMost` | either configured threshold matches | `step:<n>:tools` |
 | `silent-tools` | `every` (default 5) | consecutive tool-calling steps with no visible text hit a multiple | `silent-tools:<step>` |
+| `single-tools` | `every` (default 5) | consecutive steps with exactly one tool call hit a multiple | `single-tools:<step>` |
 | `spill` | — | DSH shortened a tool result and saved the whole of it to a file | `spill:<callId>` |
 | `file` | `prefix?`, `first?` | a file tool writes a path under `prefix`; with `first`, only the first such save of each turn | `file:<callId>` |
 | `approval` | `on: 'asked' \| 'denied'` | the approval event happens | `approval:<seq>` |
@@ -113,6 +115,7 @@ occurrence fires once per session.
 | `subagent` | `phase?: 'start' \| 'end'` | live Cordis notification for a direct child; child-generating preparers excluded | `subagent:<id>:<phase>` |
 | `workflow` | — | `tool-workflow/run-start` or `tool-workflow/run-end` | `workflow:<seq>` |
 | `plan` | — | plan mode changes | `plan:<seq>` |
+| `always` | — | no event: the text is in context from the first request on (`stand` with a `template` only) | `always` |
 | `manual` | — | only `/automated run <id>` | `manual:<uuid>` |
 
 Notes:
@@ -148,6 +151,16 @@ Notes:
   tool without emitting any non-empty visible `text` block (private `reasoning`
   does not count; parallel tool calls in one step count as one step). Visible
   assistant text, a step with no tool calls, or a new turn resets the streak.
+- `single-tools` resets on a step with several calls or none, and on a new turn.
+  A `run_code` call does not count, because the program makes its own calls. A
+  remark still waiting when the streak breaks is discarded, as with
+  `silent-tools`.
+- `turn-stopping` with `afterEdits` fires only when a file tool saved something
+  since the rule last ran in this turn, so an unchanged failure is not repeated.
+  Shell edits are not file-tool events.
+- `always` puts its text in DSH's runtime context. DSH sends that context again
+  after a compaction, and nothing is repeated while it is unchanged. The first
+  request waits for the session's rules to load.
 - `turn-stop` fires on `turn/end` (`completed`) when the final assistant reply
   ended with `stop`, context is at least `minPercent`% of DSH's compaction
   threshold (and `< 100%` when auto-compaction is on), and at least `minSteps`
@@ -197,7 +210,7 @@ Fields: `{{userMessages}}`, `{{compactionSummary}}`, `{{extracts}}`,
 `{{shortConversation}}`, `{{conversationWithTools}}`, `{{conversationWithProgress}}`,
 `{{activeShortConversation}}`, `{{activeConversationWithTools}}`, `{{activeConversationWithProgress}}`,
 `{{compactionPercent}}`, `{{compactionTokens}}`, `{{compactionThreshold}}`, `{{contextWindow}}`,
-`{{step}}`, `{{turn}}`, `{{silentToolSteps}}`, `{{toolName}}`, `{{toolCallId}}`, `{{toolArgs}}`, `{{toolOutput}}`, `{{toolIsError}}`, `{{occurrence}}`, `{{ruleId}}`,
+`{{step}}`, `{{turn}}`, `{{silentToolSteps}}`, `{{singleToolSteps}}`, `{{lastReply}}`, `{{changedFiles}}`, `{{toolName}}`, `{{toolCallId}}`, `{{toolArgs}}`, `{{toolOutput}}`, `{{toolIsError}}`, `{{occurrence}}`, `{{ruleId}}`,
 `{{ruleName}}`, `{{now}}`. Unknown placeholders stay visible in the output so a typo is not a
 silent blank.
 
@@ -217,6 +230,31 @@ omitted-bytes notice when `spillStore` is absent). Interpolated placeholder
 values and model outputs also have `<system-reminder>` / `</system-reminder>`
 tags neutralized before rendering; only the rule's own template decides whether
 an envelope is already wrapped.
+
+`{{lastReply}}` is the visible text of the agent's latest message.
+`{{changedFiles}}` lists the paths file tools saved in the current turn.
+
+### `command`
+
+```yaml
+prepare:
+  kind: command
+  run: npm test
+  timeoutMs: 120000   # default 120s, 30s on tool-pre and tool-post; DSH caps it at its shell limit
+```
+
+Runs one command through DSH's shell service (`ctx.shell`), in the session's
+working directory and under the session's sandbox policy. The exit status is the
+verdict. Exit code 0 delivers nothing. A non-zero exit code, a kill signal or a
+timeout delivers that fact, the last 4,000 bytes of each output stream, and the
+path DSH saved a longer output to.
+
+The command runs exactly as written. Placeholders are not filled, because text
+from the conversation would then run as code. It is not one of the agent's tool
+calls, so approvals and `tool-pre` rules do not apply to it; for that reason the
+`automated_settings` tool cannot create, change or enable such a rule. With
+`tool-pre` and `deny`, a failing command refuses the call and its output is the
+reason.
 
 ### `prefix`
 
@@ -353,6 +391,15 @@ unless it already is a system reminder.
   Older snapshots stay in history until replaced or pruned.
 - `start: hard` — delivery uses `agent.steer`, which may wake an idle agent.
 - `start: soft` — delivery uses `agent.inject`, which never wakes.
+
+### Trial
+
+`trial: true` lets a rule run up to the point where it would act. Instead, the
+text goes where an `observe` rule's goes, and nothing reaches the agent: no
+message, no standing text, no compaction, and a gate lets the call through. The
+cooldown applies as usual. Model calls and commands still run, since their answer
+decides whether the rule would have acted. `/automated trials` counts the results
+per rule across sessions, from the firing log.
 
 `text: soft` lets the plugin add the coalescing line from §6. `text: hard`
 delivers the author's text unmodified.
@@ -546,6 +593,7 @@ capture-phase click outside close it. The client never runs `/automated dump`.
 | command | effect |
 | --- | --- |
 | *(no verb)* / `status` / `list` | one line per rule: on/off and status |
+| `trials` | how often each rule on trial would have acted, across sessions |
 | `dump` | the rule list as JSON; for the CLI, scripts and debugging (the dock no longer uses it) |
 | `enable <id>` | enable for this session |
 | `disable <id>` | disable and clear waiting text |
@@ -578,10 +626,10 @@ and is used verbatim by the settings page's rule cards and by the dock:
 | box | controls | rule keys |
 | --- | --- | --- |
 | Name | text; blank → first six words of the message | `name` |
-| When | grouped menu of the 30 trigger kinds (*Only when I run it*, *Progress*, *Conversation events*, *Tools and files*, *Agents*), including live seams (`turn-stopping`, `tool-pre`, `tool-post`), showing only the inputs that kind needs (`TRIGGERS[].params`: number, minutes, text with tool suggestions, select, boolean, checkboxes) | `trigger` |
+| When | grouped menu of the 32 trigger kinds (*Only when I run it*, *Progress*, *Conversation events*, *Tools and files*, *Agents*), including live seams (`turn-stopping`, `tool-pre`, `tool-post`), showing only the inputs that kind needs (`TRIGGERS[].params`: number, minutes, text with tool suggestions, select, boolean, checkboxes) | `trigger` |
 | Then | radio cards: Leave a note (`guide`), Steer at next step (`steer`), Keep in context (`stand`), Compact at safe boundary (`compact`), Record note only (`observe`), plus in-seam Deny tool call (`deny`) / Ask approval (`ask`) on `tool-pre` and Block tool result (`block`) on `tool-post` | `action` |
 | Message | textarea; insert buttons for the variables; *Mark it as an automatic reminder* | `prepare.template` / `prepare.prompt`, `wrapper` |
-| More options | cadence; who writes the message (template / prefix / detached / pre-compaction / spawn / fork); subagent toolset (`inherit` / `readonly` / `none` / custom) for `spawn` and `fork`; extracts and time limit for model-written rules; on/off | `coalesce`, `prepare`, `requires`, `enabled` |
+| More options | cadence; who writes the message (template / command / prefix / detached / pre-compaction / spawn / fork); subagent toolset (`inherit` / `readonly` / `none` / custom) for `spawn` and `fork`; extracts and time limit for model-written rules; on/off; on trial | `coalesce`, `prepare`, `requires`, `enabled`, `trial` |
 
 Each row of the dock reads the rule back as a sentence built from the same
 table: `whenLabel(trigger)` → `thenLabel(action)`, plus `at most 1/N steps`
@@ -709,6 +757,9 @@ mitigations so an agent cannot trip itself or disturb the operator:
   cannot create, enable, widen, or pack-install interactive `ask` rules (or allow
   `ask_user_question` in subagent preparers); `apply_pack` installs non-ask rules
   and notes any skipped `ask` rules for the operator.
+- **Operator-only commands (`AUTOMATED_SETTINGS_OPERATOR_ONLY`):** the model
+  cannot create, change or enable a rule with a `command` preparer. It may rename,
+  disable or remove one.
 - **Provable deadlocks (`AUTOMATED_SETTINGS_STALEMATE`):** refuses unconditional
   static `tool-pre` `deny` / `tool-post` `block`, `post-compaction` + `prefix`,
   static `steps: 1` + `every_steps: 1` + `guide`/`steer`, and `maxAutoTurns: 0`

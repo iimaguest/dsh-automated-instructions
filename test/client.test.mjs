@@ -1526,3 +1526,69 @@ test('RuleEditor/RuleCard fixes: clearing TEXT: message keeps reminder on, clock
   await buttonIn(clockTree, 'Save').props.onClick()
   assert.deepEqual(badClockSettings.writes.at(-1)[0].value[0].trigger, { kind: 'clock', everyMinutes: 20 })
 })
+
+test('the editor offers standing text, commands and trials without mixing up what a rule needs', async () => {
+  states = []
+  refs = []
+  effects = []
+  const settings = settingsHarness()
+  mount(undefined, settings)
+  const Card = settings.registered[0].value
+  const props = pageProps(settings)
+  let tree = await renderLoop(Card, props)
+  const act = async (fn) => { fn(); tree = await renderLoop(Card, props) }
+  const field = (name) => find(tree, (node) => node.props?.id === `rule-2-${name}`)
+  const radio = (value) => find(tree, (node) => node.props?.type === 'radio' && node.props?.name === 'rule-2-action' && node.props?.value === value)
+  const check = (label) => find(tree, (node) => node.props?.type === 'checkbox' && node.props?.['aria-label'] === label)
+  const saved = () => settings.writes.at(-1)[0].value[2]
+  await act(() => buttonIn(tree, '+ Add rule').props.onClick())
+  await act(() => field('message').props.onChange({ target: { value: 'Keep it small.' } }))
+
+  // A standing rule is complete as soon as it is chosen.
+  await act(() => field('when').props.onChange({ target: { value: 'always' } }))
+  assert.equal(radio('stand').props.checked, true)
+  assert.equal(field('message').props.value, 'Keep it small.')
+  await act(() => radio('guide').props.onChange())
+  assert.match(textOf(tree), /needs Keep in context and a fixed text/)
+
+  // A message never turns into a command, nor a command into a message.
+  await act(() => field('when').props.onChange({ target: { value: 'turn-stopping' } }))
+  await act(() => check('Only if files were saved since the last time').props.onChange({ target: { checked: true } }))
+  await act(() => field('preparer').props.onChange({ target: { value: 'command' } }))
+  assert.equal(field('message').props.value, '')
+  assert.match(textOf(tree), /Write the command first\./)
+  assert.match(textOf(tree), /Command to run/)
+  await act(() => field('message').props.onChange({ target: { value: 'npm test' } }))
+  await act(() => check('On trial').props.onChange({ target: { checked: true } }))
+  assert.match(textOf(tree), /On trial: it is recorded, not delivered/)
+  buttonIn(tree, 'Save').props.onClick()
+  await settle()
+  const { id, name, ...rule } = saved()
+  assert.deepEqual(rule, {
+    enabled: true, trigger: { kind: 'turn-stopping', afterEdits: true }, prepare: { kind: 'command', run: 'npm test', timeoutMs: 120000 },
+    action: 'guide', coalesce: { everySteps: 1 }, trial: true,
+  })
+})
+
+test('a pack can be added on trial and still counts as unedited', async () => {
+  states = []
+  refs = []
+  effects = []
+  const settings = settingsHarness()
+  mount(undefined, settings)
+  const Card = settings.registered[0].value
+  const props = pageProps(settings)
+  let tree = await renderLoop(Card, props)
+  find(tree, (node) => node.props?.['data-pack'] === 'hands-off').props.onClick()
+  tree = await renderLoop(Card, props)
+  buttonIn(tree, 'Add on trial').props.onClick()
+  tree = await renderLoop(Card, props)
+  assert.equal(buttonIn(tree, 'Add on trial').props.disabled, true)
+  assert.equal(buttonIn(tree, 'Remove pack').props.disabled, false)
+  assert.match(textOf(tree), /on trial/)
+  buttonIn(tree, 'Save').props.onClick()
+  await settle()
+  const added = settings.writes.at(-1)[0].value.at(-1)
+  assert.equal(added.id, 'pack-hands-off')
+  assert.equal(added.trial, true)
+})
