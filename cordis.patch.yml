@@ -1,9 +1,10 @@
 # The automated-instructions bundle patch.
 #
-# One Host plugin row. Its `config.rules` is the deployment's default rule list:
-# every session copies it once, at creation. Edit the rules here for a
-# config-first deployment (including `dsh headless --patch`), or leave the
-# defaults and manage them from the composer dock in the Web profile.
+# One Host plugin row. Its `config.rules` is the deployment's default rule list.
+# Every session runs it with the session's own changes on top, so an edit reaches
+# running sessions at once. Edit the rules here for a config-first deployment
+# (including `dsh headless --patch`), or leave the defaults and manage them from
+# the composer dock in the Web profile.
 - insert:
     - id: automated-instructions
       name: dsh-automated-instructions

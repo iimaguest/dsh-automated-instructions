@@ -26,9 +26,11 @@ Only the built-in compaction reminder starts enabled. It restores bounded user t
 | Proactive Compaction | Detached check after a clean stop turn (≥60% threshold, ≥4 steps) triggering idle compaction; costly |
 | Explain Tool Steps | After 5 consecutive silent tool steps, remind the model to narrate progress alongside its next tool call |
 | Safety Guardrails | 5 zero-model tool-seam rules: `deny` `git push --force`, `ask` before `rm -rf` / `sudo ` / `git reset --hard`, and `block` private keys in tool output |
-| Verified Delivery Loop | 3 coordinated rules: immediate `tool-post` failure diagnosis, batched edit verification, and a `turn-stopping` read-only `fork` verifier (`tools: readonly`) before closing multi-step turns; costly |
+| Verified Delivery Loop | 3 coordinated rules: a note when a call or command fails, batched edit verification, and a `turn-stopping` read-only `fork` verifier (`tools: readonly`) before closing multi-step turns; costly |
 | Long-Session Autopilot | 4 coordinated lifecycle rules: 85% `pre-compaction` prep, proactive idle `compact` at clean stops, warm-cache `post-compaction` drift check, and `max-tokens` continuation; costly |
 | Silent Audit Trail | 3 `observe`-only rules logging tool errors, compaction fidelity, and pre-close turn compliance off-surface with zero context cost; costly |
+| Partial View | DSH reports that output was cut short, or a `grep`/`glob` matched nothing: neither proves something is absent |
+| First Bearings | The first file a turn saves: name the assumption behind the edit and how it will be checked |
 
 Each pack installs one or more editable rules. Applying twice does not overwrite your edits. Removing a pack keeps modified rules; remove those individually. Prompt-based packs are advisory, while `tool-pre` (`deny`/`ask`) and `tool-post` (`block`) packs act as synchronous fail-open gates in DSH's tool waterfalls. Usage triggers need provider reporting.
 

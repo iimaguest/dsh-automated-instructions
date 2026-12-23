@@ -145,12 +145,12 @@ where a session has made an explicit override in its dock.
         trigger: { kind: tool-pre, name: bash, match: "rm -rf" }
         prepare:
           kind: template
-          template: "Confirm destructive bash call: {{toolArgs}}"
+          template: "Destructive bash call: {{toolArgs}}."
         action: ask
 
       - id: log-tool-errors
         name: Tool error observer
-        trigger: { kind: tool-post, onlyErrors: true }
+        trigger: { kind: tool-result, outcome: failed }
         prepare:
           kind: template
           template: "Tool {{toolName}} failed at step {{step}}: {{toolOutput}}"

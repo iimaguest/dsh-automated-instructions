@@ -1,24 +1,7 @@
 // Generate a one-run overlay. No profile edits or additional dependencies.
 import { fileURLToPath } from 'node:url'
-import { defaultRules, normalizeConfig } from './lib/core.js'
+import { defaultRules, denyInsteadOfAsk, normalizeConfig } from './lib/core.js'
 import { PACKS } from './lib/packs.js'
-
-function adaptRuleForHeadless(rule) {
-  const copy = JSON.parse(JSON.stringify(rule))
-  // Headless has no interactive approval channel: `ask` would degrade to generic
-  // APPROVAL_UNAVAILABLE and discard the rule's message. Convert to `deny` so
-  // the agent sees the exact reason while still failing closed.
-  if (copy.action === 'ask') {
-    copy.action = 'deny'
-    if (copy.prepare?.kind === 'template' && typeof copy.prepare.template === 'string') {
-      const base = copy.prepare.template
-      copy.prepare.template = /please confirm before execution\.?/i.test(base)
-        ? base.replace(/please confirm before execution\.?/i, 'Blocked in headless mode (no approval channel).')
-        : `${base} (Blocked in headless mode: no approval channel.)`
-    }
-  }
-  return copy
-}
 
 const args = new Set(process.argv.slice(2))
 if (!args.size || args.has('--list')) {
@@ -41,7 +24,9 @@ if (!args.size || args.has('--list')) {
     if (pack.rules.some(r => r.prepare.kind !== 'template') && !allowModel) throw Error('Extra model requests require --allow-model')
     if (pack.rules.every(r => r.trigger.kind === 'manual')) throw Error(`${id} requires an interactive /automated run command`)
     if (pack.rules.some(r => r.action === 'observe')) logFirings = true
-    rules.push(...pack.rules.map(adaptRuleForHeadless))
+    // Headless has no interactive approval channel: `ask` would degrade to a generic
+    // APPROVAL_UNAVAILABLE and discard the rule's message, so it denies with it.
+    rules.push(...pack.rules.map(rule => denyInsteadOfAsk(rule, 'in headless mode')))
   }
   const config = { rules, agentTool: allowTool, logFirings }
   normalizeConfig(config)

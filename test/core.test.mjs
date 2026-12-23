@@ -32,6 +32,7 @@ import {
   renderTemplate,
   renderUserMessageList,
   resolveToolRestriction,
+  toolOutcome,
   triggerLabel,
   truncateBody,
   wrapReminder,
@@ -185,11 +186,10 @@ test('usage samples replace within an attempt, add across retries and ignore mis
 
 test('nested tool results resolve call IDs and all available patch paths', () => {
   const state = foldEvents([at(0,'tool/call',{name:'apply_patch',callId:'x'}),at(1,'tool/call',{name:'edit',callId:'y'})],'/repo')
-  const message = {role:'tool',toolCallId:'x',source:{kind:'tool',callId:'x'},content:[{type:'text',text:'Full formatted result stored at: /tmp/test'}]}
+  const message = {role:'tool',toolCallId:'x',source:{kind:'tool',callId:'x'},content:[]}
   const result = at(2,'tool/result',{message,meta:{diffs:[{path:'/repo/docs/first'},{path:'/repo/src/second'}]}})
   applyEvent(state,result)
   assert.equal(dueOccurrence(state,{trigger:{kind:'file',prefix:'src/'}},result),'file:x')
-  assert.equal(dueOccurrence(state,{trigger:{kind:'spill'}},result),'spill:x')
   assert.equal(dueOccurrence(state,{trigger:{kind:'file'}},at(3,'tool/result',{message,meta:{diffs:[]}})),'file:x')
   const failed = at(4,'tool/result',{message:{...message,toolCallId:'y',isError:true},meta:{path:'/repo/src/rejected'}})
   assert.equal(dueOccurrence(state,{trigger:{kind:'file'}},failed),null)
@@ -204,19 +204,70 @@ test('approval outcomes distinguish rejection and cancellation; workflow names m
   assert.equal(parseCommand('edit r {"text":"a   b"}').rest,'{"text":"a   b"}')
 })
 
-test('spill and file triggers read the tool result', () => {
-  const spill = normalizeConfig({ rules: [{ id: 's', trigger: { kind: 'spill' }, prepare: { kind: 'template', template: 't' } }] }).rules[0]
-  const event = at(5, 'tool/result', {
-    callId: 'c9', name: 'web_fetch',
-    content: [{ type: 'text', text: 'x Full formatted result stored at: /tmp/a.txt' }],
-  })
-  assert.equal(dueOccurrence(createState(), spill, event), 'spill:c9')
-
+test('file triggers read the paths a tool result reports', () => {
   const file = normalizeConfig({ rules: [{ id: 'f', trigger: { kind: 'file', prefix: 'src/' }, prepare: { kind: 'template', template: 't' } }] }).rules[0]
   const write = at(6, 'tool/result', { callId: 'c10', name: 'write', content: [], meta: { path: 'src/a.ts' } })
   assert.equal(dueOccurrence(createState(), file, write), 'file:c10')
   const outside = at(7, 'tool/result', { callId: 'c11', name: 'write', content: [], meta: { path: 'docs/a.md' } })
   assert.equal(dueOccurrence(createState(), file, outside), null)
+})
+
+test('a first-save rule fires for the first matching file of each turn', () => {
+  const first = normalizeRule({ id: 'f', trigger: { kind: 'file', prefix: 'src/', first: true }, prepare: { kind: 'template', template: 't' } })
+  const state = createState()
+  let seq = 0
+  const next = (type, data) => {
+    const event = at(seq += 1, type, data)
+    applyEvent(state, event)
+    return dueOccurrence(state, first, event)
+  }
+  const save = (callId, path, extra) => next('tool/result', { callId, name: 'write', content: [], meta: { path }, ...extra })
+  next('turn/start', { turn: 1 })
+  assert.equal(save('a', 'docs/a.md'), null, 'outside the prefix')
+  assert.equal(save('b', 'src/b.js', { error: 'refused' }), null, 'a refused edit saves nothing')
+  assert.equal(save('c', 'src/c.js'), 'file:c')
+  assert.equal(save('d', 'src/d.js'), null)
+  next('turn/start', { turn: 2 })
+  assert.equal(save('e', 'src/c.js'), 'file:e', 'a new turn starts over')
+  assert.throws(() => normalizeRule({ ...first, trigger: { kind: 'file', first: 'yes' } }), /trigger\.first/)
+})
+
+test('tool outcomes come from structured results, never from the output text', () => {
+  const shell = (value) => ({ name: 'bash', value: { kind: 'foreground', exitCode: 0, signal: null, timedOut: false, stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false }, ...value } })
+  const read = (args, count, totalLines, offset = 1) => ({ name: 'read', args, value: { offset, totalLines, lines: Array.from({ length: count }, (_, i) => ({ number: offset + i, text: '' })) } })
+  const expected = {
+    failed: [
+      shell({ exitCode: 1 }), shell({ exitCode: null, signal: 'SIGKILL' }), shell({ exitCode: null, timedOut: true }),
+      { ...shell({ exitCode: 2 }), name: 'pwsh' }, { name: 'web_fetch', isError: true },
+      { name: 'job_output', job: { status: 'completed', exitCode: 3 } }, { name: 'job_output', job: { status: 'failed' } },
+    ],
+    partial: [
+      shell({ stdout: { text: '', truncated: true } }), shell({ stderr: { text: '', truncated: true } }),
+      read({}, 2000, 2600), read({ limit: 500 }, 300, 900), read({ offset: 50 }, 10, 900, 50),
+      { name: 'grep', value: { matches: [{}] }, meta: { truncated: true } }, { name: 'glob', value: { paths: ['a'], incomplete: '' } },
+      { name: 'web_fetch', value: {}, meta: { truncated: true } }, { name: 'any_tool', withheld: true },
+    ],
+    empty: [{ name: 'grep', value: { matches: [] } }, { name: 'glob', value: { paths: [] } }],
+    overwrote: [{ name: 'write', value: { operation: 'update' } }],
+  }
+  const none = [
+    shell({ stdout: { text: 'Error: failed [exit code: 1] No matches found (Output capped.', truncated: false } }),
+    { name: 'bash', value: { kind: 'background', jobId: 'j' } }, { name: 'grep', value: { matches: [{}] }, meta: { truncated: false } },
+    { name: 'job_output', job: { status: 'running' } }, { name: 'job_output', job: { status: 'killed' } }, { name: 'job_output', job: { status: 'completed', exitCode: 0 } },
+    read({}, 40, 40), read({ limit: 10 }, 10, 900), { name: 'write', value: { operation: 'create' } },
+    { name: 'mcp_tool', value: { exitCode: 7, matches: [], operation: 'update' } }, { name: 'bash', value: undefined }, { name: 'read', value: 'text' },
+  ]
+  for (const [outcome, calls] of Object.entries(expected)) {
+    for (const call of calls) {
+      for (const other of Object.keys(expected)) assert.equal(toolOutcome(other, call), other === outcome, `${other} for ${JSON.stringify(call).slice(0, 120)}`)
+    }
+    for (const call of none) assert.equal(toolOutcome(outcome, call), false, `${outcome} for ${JSON.stringify(call).slice(0, 120)}`)
+  }
+  const rule = (trigger) => normalizeRule({ id: 'r', trigger: { kind: 'tool-result', ...trigger }, prepare: { kind: 'template', template: 't' } })
+  assert.equal(triggerLabel(rule({}).trigger), 'When any tool fails')
+  assert.equal(triggerLabel(rule({ outcome: 'partial', name: 'bash' }).trigger), 'When bash returns only part of its output')
+  assert.throws(() => rule({ outcome: 'broken' }), /trigger\.outcome/)
+  assert.throws(() => rule({ name: ' ' }), /trigger\.name/)
 })
 
 test('user message collection assigns steps, shadowing and truncation', () => {
@@ -674,9 +725,8 @@ test('turn-stop gates on completed stop turn, minPercent of compaction threshold
   assert.equal(triggerLabel(rule.trigger), 'After a stop turn (≥60% threshold, ≥3 steps)')
 })
 
-test('pruned tool/result replacements do not re-trigger file or spill rules', () => {
+test('pruned tool/result replacements do not re-trigger file rules', () => {
   const fileRule = normalizeConfig({ rules: [{ id: 'f', trigger: { kind: 'file' }, prepare: { kind: 'template', template: 't' } }] }).rules[0]
-  const spillRule = normalizeConfig({ rules: [{ id: 's', trigger: { kind: 'spill' }, prepare: { kind: 'template', template: 't' } }] }).rules[0]
   const state = createState()
   applyEvent(state, at(0, 'tool/call', { name: 'edit', callId: 'c1' }))
   const original = {
@@ -688,7 +738,6 @@ test('pruned tool/result replacements do not re-trigger file or spill rules', ()
   }
   applyEvent(state, original)
   assert.equal(dueOccurrence(state, fileRule, original), 'file:c1')
-  assert.equal(dueOccurrence(state, spillRule, original), 'spill:c1')
   assert.equal(state.lastToolResult.seq, 1)
 
   const pruned = {
@@ -700,7 +749,7 @@ test('pruned tool/result replacements do not re-trigger file or spill rules', ()
   }
   applyEvent(state, pruned)
   assert.equal(dueOccurrence(state, fileRule, pruned), null, 'replacement tool/result must not re-fire file trigger')
-  assert.equal(dueOccurrence(state, spillRule, pruned), null, 'replacement tool/result must not re-fire spill trigger')
+  assert.equal(state.turnSaves.length, 1, 'replacement tool/result is not a second save')
   assert.equal(state.lastToolResult.seq, 1, 'replacement tool/result must not overwrite lastToolResult')
 })
 

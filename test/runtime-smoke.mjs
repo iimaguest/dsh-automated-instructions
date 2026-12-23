@@ -216,6 +216,83 @@ try {
     rmSync(tmp2, { recursive: true, force: true })
   }
 
+  // Outcomes pass: the plugin reads what DSH reports about each finished call,
+  // and a subagent's calls meet the gates of the session that delegated to it.
+  const tmp5 = mkdtempSync(join(root, 'dsh-automated-outcomes-'))
+  try {
+    const note = (outcome) => ({ id: outcome, trigger: { kind: 'tool-result', outcome }, action: 'guide', prepare: { kind: 'template', template: `outcome-${outcome} {{toolName}}` } })
+    const outcomeRules = [
+      note('failed'), note('partial'), note('empty'), note('overwrote'),
+      { id: 'spilled', trigger: { kind: 'spill' }, action: 'guide', prepare: { kind: 'template', template: 'outcome-spilled' } },
+      { id: 'gate', trigger: { kind: 'tool-pre', name: 'bash', match: 'gated-command' }, action: 'deny', prepare: { kind: 'template', template: 'gate-marker' } },
+    ]
+    const steps = [
+      ['bash', { command: 'echo "failed [exit code: 1]. Full formatted result stored at: nowhere"', description: 'only mentions a failure' }],
+      ['bash', { command: 'exit 3', description: 'fail' }],
+      ['bash', { command: 'yes 0123456789012345678901234567890123456789 | head -c 400000', description: 'long output' }],
+      ['glob', { pattern: '**/*.absent' }],
+      ['write', { file_path: 'a.md', content: 'one' }],
+      ['read', { file_path: 'a.md' }],
+      ['write', { file_path: 'a.md', content: 'two' }],
+      ['bash', { command: 'sleep 0.2; exit 4', description: 'background', run_in_background: true }],
+      ['job_output', { wait: true }],
+      ['subagent', { description: 'child', prompt: 'child-prompt' }],
+    ]
+    const fixture5 = join(tmp5, 'fixture5.mjs')
+    writeFileSync(fixture5, `
+      import { appendFileSync } from 'node:fs'
+      import { createRequire } from 'node:module'
+      import { pathToFileURL } from 'node:url'
+      const load = createRequire(${JSON.stringify(join(install, 'package.json'))})
+      const { isAgentLoopRequest } = await import(pathToFileURL(load.resolve('@deepseek-ai/dsh-llm')).href)
+      export const inject = ['agents', 'llm']
+      export function apply(ctx) {
+        const steps = ${JSON.stringify(steps)}
+        const count = new Map()
+        let root, job
+        ctx.on('tools/result', (exec, result) => { job = result.value?.jobId ?? job })
+        ctx.on('llm/stream', (options) => (async function* () {
+          const id = String(options.sessionId)
+          let call
+          if (isAgentLoopRequest(options)) {
+            root ??= id
+            const n = count.get(id) ?? 0
+            count.set(id, n + 1)
+            call = id === root ? steps[n] : n === 0 ? ['bash', { command: 'echo gated-command', description: 'child call' }] : undefined
+            if (call?.[0] === 'job_output') call = [call[0], { ...call[1], job_id: job }]
+            appendFileSync(${JSON.stringify(join(tmp5, 'requests5.jsonl'))}, JSON.stringify({ root: id === root, n, messages: options.messages }) + '\\n')
+          }
+          const block = call ? { type: 'tool-call', id: 'o' + id.slice(0, 4) + count.get(id), name: call[0], arguments: JSON.stringify(call[1]) } : { type: 'text', text: 'done' }
+          yield { type: 'block-start', index: 0, blockType: block.type }
+          yield call ? { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments } : { type: 'text-delta', index: 0, text: 'done' }
+          yield { type: 'block-end', index: 0, block }
+          yield { type: 'usage', usage: { inputTokens: 50, outputTokens: 5, totalTokens: 55 } }
+          yield { type: 'finish', reason: { kind: call ? 'tool-calls' : 'stop' } }
+        })())
+      }`)
+    const patch5 = join(tmp5, 'overlay5.yml')
+    writeFileSync(patch5, JSON.stringify([{
+      insert: [
+        { id: 'automated-instructions', name: join(here, '../index.js'), config: { rules: outcomeRules, agentTool: false } },
+        { id: 'local-outcomes-fixture', name: fixture5, config: {} },
+      ],
+    }]))
+    execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch5, '--json', 'outcomes fixture'], { ...opts, env: { ...env, DSH_HOME: tmp5 }, cwd: tmp5, timeout: 60000 })
+    const requests5 = readFileSync(join(tmp5, 'requests5.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    const last = requests5.filter(r => r.root).at(-1).messages
+    const seen = JSON.stringify(last).match(/outcome-[a-z]+(?: (?:bash|glob|write|job_output|read))?/g)
+    assert.deepEqual(seen, [
+      'outcome-failed bash', 'outcome-partial bash', 'outcome-spilled', 'outcome-empty glob', 'outcome-overwrote write', 'outcome-failed job_output',
+    ], 'each outcome is noted once, and output that only mentions one is not')
+    const child = requests5.filter(r => !r.root)
+    assert.ok(child.length >= 2, 'the subagent ran')
+    assert.match(JSON.stringify(child.at(-1).messages), /gate-marker/, 'the subagent met the gate of its session')
+    assert.doesNotMatch(JSON.stringify(child.at(-1).messages), /outcome-failed/, 'the subagent got no reminders')
+    console.log('PASS: tool outcomes come from DSH facts; session gates hold inside a subagent')
+  } finally {
+    rmSync(tmp5, { recursive: true, force: true })
+  }
+
   // Third headless pass: verify live automated_settings in flight — control-plane
   // immunity (apply_pack('safety-guardrails') does not self-block on BEGIN PRIVATE KEY),
   // session scope default (skips operator-only ask rules, activates block rule live
@@ -333,7 +410,7 @@ try {
     const toolRes4 = out4.trim().split('\n').map(l => JSON.parse(l)).find(e => e.type === 'tool_result' && e.callId === 'h1')
     assert.ok(toolRes4, 'bash tool result captured')
     assert.equal(toolRes4.status, 'error')
-    assert.match(toolRes4.result, /Blocked in headless mode \(no approval channel\)/, 'headless.mjs ask->deny gives explicit reason instead of generic APPROVAL_UNAVAILABLE')
+    assert.match(toolRes4.result, /Blocked: nobody can approve it in headless mode\./, 'headless.mjs ask->deny gives explicit reason instead of generic APPROVAL_UNAVAILABLE')
 
     // Verify persisted session log from pass 3 passes DSH validateStoredEvents and
     // restores session-scoped automated_settings changes via tool/result meta.decisions.

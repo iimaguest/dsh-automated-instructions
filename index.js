@@ -3,8 +3,9 @@
  *
  * A deterministic trigger prepares text, then the rule's action steers it into
  * the session. This file wires the Cordis plugin lifecycle, live execution seams
- * (`turn-stopping`, `tools/pre-execute`, `tools/post-execute`), the `/automated`
- * command, and the `automated_settings` tool onto the modules in `./lib/host/`.
+ * (`turn-stopping`, `tools/pre-execute`, `tools/post-execute`, `tools/result`),
+ * the `/automated` command, and the `automated_settings` tool onto the modules
+ * in `./lib/host/`.
  *
  * The plugin imports nothing. It runs on a stock DSH install: `agents` is the
  * only required service, and every other capability (llm, systemPrompt,
@@ -17,6 +18,7 @@ import {
   actionLabel,
   applyDecision,
   coalesceDecision,
+  commandFailed,
   dueOccurrence,
   isHardGateAction,
   isToolAllowed,
@@ -24,6 +26,7 @@ import {
   parseCommand,
   preparerLabel,
   textOfBlocks,
+  toolOutcome,
   triggerLabel,
 } from './lib/core.js'
 import { TOOL_NAME, createAutomatedSettingsTool } from './lib/tool.js'
@@ -38,6 +41,9 @@ import { createSpill } from './lib/host/spill.js'
 import { json } from './lib/host/text.js'
 
 const CLOCK_TICK_MS = 30_000
+
+/** Opens the location part of the notice DSH appends to a result it saved to a file. */
+const SPILL_NOTICE = 'Full formatted result stored at:'
 
 export const Config = createConfig(Schema)
 
@@ -385,9 +391,10 @@ export async function apply(ctx, rawConfig) {
       }
     }
     const record = host.recordForAgent(agent)
-    if (!record || record.skipped || exec?.signal?.aborted) return next()
-    if (!record.readyFlag && record.seedPromise) await record.seedPromise
-    if (sessions.get(record.id) !== record || record.skipped || !record.hasToolPreRules || exec?.signal?.aborted) return next()
+    if (!record || exec?.signal?.aborted) return next()
+    if (record.skipped) await host.inheritGates(record)
+    else if (!record.readyFlag && record.seedPromise) await record.seedPromise
+    if (sessions.get(record.id) !== record || !record.hasToolPreRules || exec?.signal?.aborted) return next()
     let callId
     let argsText
     let argsLower
@@ -502,14 +509,15 @@ export async function apply(ctx, rawConfig) {
   async function onToolPostExecute(exec, result, next) {
     const agent = exec?.agent
     const record = host.recordForAgent(agent)
-    if (!record || record.skipped || exec?.signal?.aborted) return next()
-    if (!record.readyFlag && record.seedPromise) await record.seedPromise
-    if (sessions.get(record.id) !== record || record.skipped || !record.hasToolPostRules || exec?.signal?.aborted) return next()
+    if (!record || exec?.signal?.aborted) return next()
+    if (record.skipped) await host.inheritGates(record)
+    else if (!record.readyFlag && record.seedPromise) await record.seedPromise
+    if (sessions.get(record.id) !== record || !record.hasToolPostRules || exec?.signal?.aborted) return next()
     const toolName = String(exec?.name ?? '')
     // Control-plane immunity: automated_settings echoes rule patterns/text in its own output
     // and must never self-block on tool-post.
     if (toolName === TOOL_NAME) return next()
-    const isError = result?.isError === true || result?.error != null
+    const isError = result?.isError === true || result?.error != null || commandFailed(toolName, result?.value)
     const errorCode = result?.error?.info?.code
     const preDenied = errorCode === 'AUTOMATED_RULE_DENIED'
       || errorCode === 'APPROVAL_UNAVAILABLE'
@@ -619,6 +627,58 @@ export async function apply(ctx, rawConfig) {
     }
   }
 
+  /** What each running call's tool returned, before policies such as DSH's spill policy rewrite it. */
+  const returnedContent = new WeakMap()
+
+  /** Whether the model's copy lacks some of what the tool returned. */
+  function isWithheld(returned, final) {
+    if (!Array.isArray(returned) || !Array.isArray(final) || returned === final) return false
+    const images = (content) => content.filter((block) => block?.type === 'image').length
+    return !textOfBlocks(final).includes(textOfBlocks(returned)) || images(final) < images(returned)
+  }
+
+  /** The job a `job_output` call read. Its exit code is only in the registry's own view. */
+  function jobOf(exec, value) {
+    if (exec.name !== 'job_output' || value?.job === undefined) return undefined
+    try {
+      return ctx.get('jobs')?.get?.(value.job.id, exec.agent?.id) ?? value.job
+    } catch {
+      return value.job
+    }
+  }
+
+  /** Fire the rules that wait for a call's outcome, once DSH has settled what the model receives. */
+  function onToolResult(exec, result) {
+    const returned = returnedContent.get(exec)
+    returnedContent.delete(exec)
+    const record = host.recordForAgent(exec?.agent)
+    if (!record?.hasToolResultRules || record.skipped || exec.name === TOOL_NAME) return
+    // A nested call returns to the program that made it, not to the model; a
+    // call the user stopped has no outcome to remark on.
+    if (exec.parent !== undefined || exec.signal?.aborted) return
+    const { value, meta, content } = result ?? {}
+    const isError = result?.isError === true || result?.error != null
+    const withheld = !isError && isWithheld(returned, content)
+    const call = { name: String(exec.name ?? ''), args: exec.arguments, value, meta, isError, withheld, job: jobOf(exec, value) }
+    const failed = toolOutcome('failed', call)
+    for (const rule of [...record.rules]) {
+      const { kind, name: only, outcome = 'failed' } = rule.trigger
+      const due = kind === 'spill' ? withheld && textOfBlocks(content).includes(SPILL_NOTICE)
+        : kind === 'tool-result' && (only === undefined || only === call.name) && toolOutcome(outcome, call)
+      if (!due) continue
+      const text = rule.prepare.kind === 'template' ? rule.prepare.template : rule.prepare.prompt
+      void host.fire(record, rule, kind === 'spill' ? `spill:${exec.callId}` : `tool-result:${outcome}:${exec.callId}`, {
+        tool: {
+          name: call.name,
+          callId: String(exec.callId ?? ''),
+          argsText: text.includes('{{toolArgs}}') ? safeToolArgsText(exec) : '',
+          outputText: text.includes('{{toolOutput}}') ? safeToolOutputText(result) : '',
+          isError: failed,
+        },
+      })
+    }
+  }
+
   ctx.on('agent/turn-stopping', async (payload) => {
     try {
       await onTurnStopping(payload)
@@ -637,11 +697,20 @@ export async function apply(ctx, rawConfig) {
   })
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
+    if (exec && typeof exec === 'object') returnedContent.set(exec, result?.content)
     try {
       return await onToolPostExecute(exec, result, next)
     } catch (error) {
       log.warn(`tools/post-execute handling failed (fail-open): ${String(error)}`)
       return next()
+    }
+  })
+
+  ctx.on('tools/result', (exec, result) => {
+    try {
+      onToolResult(exec, result)
+    } catch (error) {
+      log.warn(`tools/result handling failed: ${String(error)}`)
     }
   })
 

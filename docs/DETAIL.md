@@ -101,10 +101,11 @@ occurrence fires once per session.
 | `tool` | `name` | that tool is called | `tool:<name>:<callId>` |
 | `tool-pre` | `name?`, `match?` | synchronous `tools/pre-execute` waterfall before tool dispatch (supports `deny`, `ask`, `observe`, or notes; fail-open) | `tool-pre:<name>:<callId>` |
 | `tool-post` | `name?`, `match?`, `onlyErrors?` | synchronous `tools/post-execute` waterfall after tool dispatch (`guide` attaches `additionalContexts`, `block` turns result into error feedback; fail-open) | `tool-post:<name>:<callId>` |
+| `tool-result` | `outcome` (default `failed`), `name?` | a finished call had that outcome, read on DSH's observe-only `tools/result` event | `tool-result:<outcome>:<callId>` |
 | `step-tools` | `atLeast` or `atMost` | either configured threshold matches | `step:<n>:tools` |
 | `silent-tools` | `every` (default 5) | consecutive tool-calling steps with no visible text hit a multiple | `silent-tools:<step>` |
-| `spill` | — | a tool result contains a spill marker | `spill:<callId>` |
-| `file` | `prefix?` | a file tool writes a path under `prefix` | `file:<callId>` |
+| `spill` | — | DSH shortened a tool result and saved the whole of it to a file | `spill:<callId>` |
+| `file` | `prefix?`, `first?` | a file tool writes a path under `prefix`; with `first`, only the first such save of each turn | `file:<callId>` |
 | `approval` | `on: 'asked' \| 'denied'` | the approval event happens | `approval:<seq>` |
 | `retry` | — | an `llm/retry` is committed | `retry:<seq>` |
 | `model` | — | the model selection changes | `model:<seq>` |
@@ -116,6 +117,28 @@ occurrence fires once per session.
 
 Notes:
 
+- `tool-result` reads facts, never wording. Each outcome comes from the tool's
+  structured result or DSH's error flag; the output text is not searched, so a
+  log that mentions an error is not a failed command:
+
+  | outcome | what DSH reported |
+  | --- | --- |
+  | `failed` | an error result; a `bash` or `pwsh` command with a non-zero exit code, a kill signal or a timeout; a `job_output` call on a background job that failed or exited non-zero |
+  | `partial` | the model's copy lacks some of what the tool returned; `bash`/`pwsh` truncated a stream; `grep`, `glob` or `web_fetch` set its truncation flag, or a search could not read every path; `read` stopped before the end of the file without being asked for that many lines |
+  | `empty` | `grep` or `glob` returned no match |
+  | `overwrote` | `write` replaced an existing file |
+
+  Any other tool only ever counts as `failed` (its error flag) or `partial` (its
+  output was shortened). A non-zero exit is a fact, not a verdict: `grep` in a
+  shell exits 1 when nothing matches, so word the note accordingly.
+- A `tool-result` rule fires after DSH has settled what the model receives, so it
+  also sees calls that DSH's timeout policy ended. It cannot change the result;
+  use `tool-post` for that. Calls nested in a program, and calls you stopped, are
+  ignored. Within its cooldown a firing is dropped, not delivered later, because
+  the remark is about that one call.
+- `tool-post` with `onlyErrors` uses the same definition of a failed call, but
+  runs earlier: a capped search does not yet name its saved file, and an
+  oversized result is not yet shortened.
 - `active`, `tokens`, and `tools` are edge-triggered on milestone crossings
   (the counter must actually cross a multiple of `every` / `everyMs` on that
   event), and their occurrence ids carry the crossed milestone value so adding
@@ -361,7 +384,9 @@ coalesce:
 
 - The first firing of a rule is immediate.
 - While the rule is inside its window, a firing becomes the **waiting text**,
-  replacing any earlier waiting text. Newest wins.
+  replacing any earlier waiting text. Newest wins. Rules about one moment
+  (`tool-pre`, `tool-post`, `tool-result`, `turn-stopping`, and the `observe` and
+  `compact` actions) drop the firing instead.
 - At every step end and turn end, waiting text is delivered if
   `currentStep - lastDeliveredStep >= everySteps`.
 - `lastDeliveredStep` is the admitted-step ordinal at delivery, and is
@@ -459,9 +484,12 @@ standing values and silent reviewer cooldowns are not recovered from the log.
 - An ordinary `sessions.fork` child inherits the parent's events and therefore
   its decisions, exactly as a restart would rebuild them.
 - A subagent session (`header.origin === 'subagent'` or
-  `header.delegationDepth > 0`) gets **no rules**. Without this, every subagent
-  would run the parent's cadence and their reminders would compete with the
-  delegation.
+  `header.delegationDepth > 0`) gets **no reminders**. Without this, every
+  subagent would run the parent's cadence and their reminders would compete
+  with the delegation. It does run the **hard gates** (`deny`, `ask`, `block`)
+  of the session that delegated to it, session decisions included, or the
+  configured defaults once that session is gone. DSH pins subagent approvals to
+  `never`, so an `ask` gate denies there, and its reason says so.
 - The fold is per session and rebuilt from the log; there is no cross-session
   state and no plugin-side store.
 
@@ -550,7 +578,7 @@ and is used verbatim by the settings page's rule cards and by the dock:
 | box | controls | rule keys |
 | --- | --- | --- |
 | Name | text; blank → first six words of the message | `name` |
-| When | grouped menu of the 29 trigger kinds (*Only when I run it*, *Progress*, *Conversation events*, *Tools and files*, *Agents*), including live seams (`turn-stopping`, `tool-pre`, `tool-post`), showing only the inputs that kind needs (`TRIGGERS[].params`: number, minutes, text with tool suggestions, select, boolean, checkboxes) | `trigger` |
+| When | grouped menu of the 30 trigger kinds (*Only when I run it*, *Progress*, *Conversation events*, *Tools and files*, *Agents*), including live seams (`turn-stopping`, `tool-pre`, `tool-post`), showing only the inputs that kind needs (`TRIGGERS[].params`: number, minutes, text with tool suggestions, select, boolean, checkboxes) | `trigger` |
 | Then | radio cards: Leave a note (`guide`), Steer at next step (`steer`), Keep in context (`stand`), Compact at safe boundary (`compact`), Record note only (`observe`), plus in-seam Deny tool call (`deny`) / Ask approval (`ask`) on `tool-pre` and Block tool result (`block`) on `tool-post` | `action` |
 | Message | textarea; insert buttons for the variables; *Mark it as an automatic reminder* | `prepare.template` / `prepare.prompt`, `wrapper` |
 | More options | cadence; who writes the message (template / prefix / detached / pre-compaction / spawn / fork); subagent toolset (`inherit` / `readonly` / `none` / custom) for `spawn` and `fork`; extracts and time limit for model-written rules; on/off | `coalesce`, `prepare`, `requires`, `enabled` |

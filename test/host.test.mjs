@@ -3028,3 +3028,142 @@ test('hook, lifecycle & subagent fixes: pre-execute abort preserves deny/ask, sa
     assert.ok(warnings.some((w) => /without matching a local child agent/.test(w)), 'warns when subagent policy was never applied locally')
   }
 })
+
+test('a subagent, however deep, runs the gates of its session and none of its reminders', async () => {
+  const h = harness()
+  const rule = (id, trigger, action) => ({ id, trigger, action, prepare: { kind: 'template', template: id } })
+  await apply(h.ctx, baseConfig([
+    rule('nudge', { kind: 'tool-post' }, 'guide'),
+    rule('refused', { kind: 'tool-pre', name: 'bash', match: 'push' }, 'deny'),
+    ...PACKS.find((pack) => pack.id === 'safety-guardrails').rules.filter((r) => r.id === 'pack-safety-ask-rm'),
+    rule('leaked', { kind: 'tool-post', match: 'SECRET' }, 'block'),
+  ]))
+  await settle()
+  const spawn = (id, parentSession) => {
+    const header = { origin: 'subagent', delegationDepth: 1, parentSession }
+    const agent = { ...h.agent, id, session: { id, header, readEvents: async () => [] } }
+    h.emit('agent/created', { agent })
+    return agent
+  }
+  const child = spawn('child', h.st.id)
+  const grandchild = spawn('grandchild', 'child')
+  let calls = 0
+  const exec = (agent, command) =>
+    ({ agent, name: 'bash', callId: `c${calls += 1}`, args: { command }, signal: new AbortController().signal })
+
+  for (const agent of [child, grandchild]) {
+    assert.equal((await h.emitToolPre(exec(agent, 'git push'))).reason, 'refused')
+    const confirm = await h.emitToolPre(exec(agent, 'rm -rf build'))
+    assert.equal(confirm.kind, 'deny')
+    assert.match(confirm.reason, /rm -rf build.*Blocked: nobody can approve it in a subagent\.$/)
+    assert.equal((await h.emitToolPost(exec(agent, 'env'), { content: [{ type: 'text', text: 'SECRET' }] })).kind, 'block')
+    const clean = await h.emitToolPost(exec(agent, 'ls'), { content: [{ type: 'text', text: 'a.js' }] })
+    assert.deepEqual(clean, { kind: 'accept' })
+  }
+
+  // What the operator switches off for the session is off for its subagents too.
+  await h.command('disable refused')
+  assert.equal((await h.emitToolPre(exec(grandchild, 'git push'))).kind, 'allow')
+})
+
+test('a shell command that exits non-zero, is killed or times out counts as a failed tool', async () => {
+  const h = harness()
+  await apply(h.ctx, baseConfig([{
+    id: 'failed', trigger: { kind: 'tool-post', onlyErrors: true }, action: 'observe',
+    prepare: { kind: 'template', template: '{{toolName}} {{toolIsError}}' },
+  }]))
+  await settle()
+  const post = (name, value) => h.emitToolPost(
+    { agent: h.agent, name, callId: `${name}-${JSON.stringify(value)}`, args: {}, signal: new AbortController().signal },
+    { isError: false, value, content: [{ type: 'text', text: 'output' }] },
+  )
+  await post('bash', { exitCode: 0, signal: null })
+  await post('grep', { exitCode: 1 }) // no match is not a failure
+  await post('bash', { exitCode: 1, signal: null })
+  await post('bash', { exitCode: null, signal: 'SIGKILL' })
+  await post('bash', { exitCode: null, signal: null, timedOut: true })
+  await post('pwsh', { exitCode: 2, signal: null })
+  const dumped = JSON.parse((await h.command('dump')).text)
+  assert.deepEqual(dumped.observations.map((item) => item.text), ['bash true', 'bash true', 'bash true', 'pwsh true'])
+})
+
+test('tool-result and spill rules act on what the model finally receives', async () => {
+  const h = harness()
+  const rule = (id, trigger, everySteps = 1) => ({ id, trigger, action: 'guide', prepare: { kind: 'template', template: `${id} {{toolName}} {{toolIsError}}` }, coalesce: { everySteps } })
+  const jobs = { get: (id, caller) => ({ id, status: 'completed', exitCode: caller === 'session-1' ? 4 : 0 }) }
+  const get = h.ctx.get
+  h.ctx.get = (name) => (name === 'jobs' ? jobs : get(name))
+  await apply(h.ctx, baseConfig([
+    rule('failed', { kind: 'tool-result' }),
+    rule('partial', { kind: 'tool-result', outcome: 'partial' }),
+    rule('empty', { kind: 'tool-result', outcome: 'empty', name: 'grep' }),
+    rule('spilled', { kind: 'spill' }),
+  ]))
+  await settle()
+  const text = (value) => [{ type: 'text', text: value }]
+  let calls = 0
+  /** One call through both seams, as DSH runs it: post-execute sees the tool's own content, tools/result the final one. */
+  const run = async (name, result, final = result.content, extra = {}) => {
+    const exec = { agent: h.agent, name, callId: `r${calls += 1}`, arguments: {}, signal: new AbortController().signal, ...extra }
+    const before = h.calls.length
+    await h.emitToolPost(exec, result)
+    h.emit('tools/result', exec, { ...result, content: final })
+    await settle()
+    return h.calls.slice(before).map((call) => call.message.content[0].text.match(/(?:failed|partial|empty|spilled) \w+ (?:true|false)/g).join(', '))
+  }
+  const notice = '\n\n(Omitted 90 bytes. Full formatted result stored at: /tmp/x. Read it.)'
+  const long = 'a'.repeat(100)
+
+  assert.deepEqual(await run('bash', { value: { exitCode: 2 }, content: text('boom') }), ['failed bash true'])
+  assert.deepEqual(await run('job_output', { value: { job: { id: 'j', status: 'completed', detail: 'exit code: 4' } }, content: text('') }), ['failed job_output true'])
+  assert.deepEqual(await run('web_fetch', { value: {}, content: text(long) }, text(`aaaaa${notice}`)), ['partial web_fetch false, spilled web_fetch false'], 'one message for both rules')
+  assert.deepEqual(await run('grep', { value: { matches: [] }, content: text('No matches found') }), ['empty grep false'])
+  assert.deepEqual(await run('view', { value: {}, content: [...text('t'), { type: 'image' }] }, text('t\n[image]')), ['partial view false'], 'a dropped image is withheld output')
+
+  // Text that only mentions these outcomes, a longer final text, and calls that never reached the model.
+  assert.deepEqual(await run('read', { value: {}, content: text(`docs quote it${notice}`) }), [])
+  assert.deepEqual(await run('bash', { value: { exitCode: 0 }, content: text('No matches found [exit code: 1]') }), [])
+  assert.deepEqual(await run('web_fetch', { value: {}, content: text('all of it') }, text('all of it, plus a note')), [])
+  assert.deepEqual(await run('glob', { value: { paths: [] }, content: text('No files found') }), [], 'another tool')
+  assert.deepEqual(await run('bash', { value: { exitCode: 1 }, content: text('') }, undefined, { parent: {} }), [], 'nested in a program')
+  const stopped = new AbortController()
+  stopped.abort()
+  assert.deepEqual(await run('bash', { isError: true, content: text('') }, undefined, { signal: stopped.signal }), [], 'stopped by the user')
+})
+
+test('a tool-result note inside its cooldown is dropped, not delivered steps later', async () => {
+  const h = harness()
+  await apply(h.ctx, baseConfig(PACKS.find((pack) => pack.id === 'partial-view').rules))
+  await settle()
+  h.append('turn/start', { turn: 1 })
+  for (let step = 1; step <= 24; step += 1) {
+    h.append('step/start', { turn: 1, step })
+    if ([1, 3, 4, 13].includes(step)) {
+      h.emit('tools/result', { agent: h.agent, name: 'grep', callId: `g${step}`, arguments: {} }, { value: { matches: [] }, content: [] })
+    }
+    h.append('step/end', { turn: 1, step })
+    await settle()
+  }
+  const sent = h.calls.map((call) => call.message)
+  assert.deepEqual(sent.map((message) => message.source.occurrence), ['tool-result:empty:g1', 'tool-result:empty:g13'])
+  for (const message of sent) assert.doesNotMatch(message.content[0].text, /delivered at step/)
+})
+
+test('First Bearings speaks once in each turn that saves a file', async () => {
+  const h = harness()
+  await apply(h.ctx, baseConfig(PACKS.find((pack) => pack.id === 'first-bearings').rules))
+  await settle()
+  for (const turn of [1, 2]) {
+    h.append('turn/start', { turn })
+    for (let step = 1; step <= 3; step += 1) {
+      const callId = `e${turn}-${step}`
+      h.append('step/start', { turn, step })
+      h.append('tool/call', { name: 'edit', callId })
+      h.append('tool/result', { message: { toolCallId: callId, content: [] }, meta: { path: '/repo/a.js' } })
+      h.append('step/end', { turn, step })
+      await settle()
+    }
+    h.append('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  assert.deepEqual(h.calls.map((call) => call.message.source.occurrence), ['file:e1-1', 'file:e2-1'])
+})
