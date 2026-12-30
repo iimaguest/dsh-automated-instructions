@@ -690,6 +690,18 @@ test('tool-only provable-deadlock refusals, smart live-seam defaults, and prefli
     rule_action: 'stand', text: 'Current step is {{step}} at {{now}}.',
   }, values())
   assert.match(dynStand.notes.join(' '), /dynamic placeholders/)
+
+  // 7) tool-post + onlyErrors on non-block actions suggests tool-result; block stays quiet
+  const postErrObserve = planSettingsAction({
+    action: 'add', id: 'post-err-obs', trigger_kind: 'tool-post', trigger: { onlyErrors: true },
+    rule_action: 'observe', text: 'Failed {{toolName}}.',
+  }, values())
+  assert.match(postErrObserve.notes.join(' '), /prefer trigger_kind="tool-result"/)
+  const postErrBlock = planSettingsAction({
+    action: 'add', id: 'post-err-blk', trigger_kind: 'tool-post', trigger: { onlyErrors: true },
+    rule_action: 'block', text: 'Rewritten error.',
+  }, values())
+  assert.doesNotMatch(postErrBlock.notes.join(' '), /prefer trigger_kind="tool-result"/)
 })
 
 test('tool guardrails close ask widening, turn-reasons/step-tools loops, scope-split stalemate, session reset keys, and normalized remove_pack', async () => {

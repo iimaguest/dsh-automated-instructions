@@ -18,7 +18,6 @@ import {
   actionLabel,
   applyDecision,
   coalesceDecision,
-  commandFailed,
   dueOccurrence,
   isHardGateAction,
   isToolAllowed,
@@ -557,7 +556,13 @@ export async function apply(ctx, rawConfig) {
     // Control-plane immunity: automated_settings echoes rule patterns/text in its own output
     // and must never self-block on tool-post.
     if (toolName === TOOL_NAME) return next()
-    const isError = result?.isError === true || result?.error != null || commandFailed(toolName, result?.value)
+    const isError = toolOutcome('failed', {
+      name: toolName,
+      value: result?.value,
+      meta: result?.meta,
+      isError: result?.isError === true || result?.error != null,
+      job: jobOf(exec, result?.value),
+    })
     const errorCode = result?.error?.info?.code
     const preDenied = errorCode === 'AUTOMATED_RULE_DENIED'
       || errorCode === 'APPROVAL_UNAVAILABLE'
@@ -679,7 +684,7 @@ export async function apply(ctx, rawConfig) {
 
   /** The job a `job_output` call read. Its exit code is only in the registry's own view. */
   function jobOf(exec, value) {
-    if (exec.name !== 'job_output' || value?.job === undefined) return undefined
+    if (exec?.name !== 'job_output' || value?.job === undefined) return undefined
     try {
       return ctx.get('jobs')?.get?.(value.job.id, exec.agent?.id) ?? value.job
     } catch {

@@ -3081,16 +3081,19 @@ test('putting a rule on trial takes back what it already said or was about to sa
   assert.match(shown(), /limits text/, 'ending the trial puts it to work')
 })
 
-test('a shell command that exits non-zero, is killed or times out counts as a failed tool', async () => {
+test('a shell command that exits non-zero, is killed or times out, a stopped patch, or a failed job counts as a failed tool', async () => {
   const h = harness()
+  const jobs = { get: (id, caller) => ({ id, status: 'completed', exitCode: caller === 'session-1' ? 4 : 0 }) }
+  const get = h.ctx.get
+  h.ctx.get = (name) => (name === 'jobs' ? jobs : get(name))
   await apply(h.ctx, baseConfig([{
     id: 'failed', trigger: { kind: 'tool-post', onlyErrors: true }, action: 'observe',
     prepare: { kind: 'template', template: '{{toolName}} {{toolIsError}}' },
   }]))
   await settle()
-  const post = (name, value) => h.emitToolPost(
-    { agent: h.agent, name, callId: `${name}-${JSON.stringify(value)}`, args: {}, signal: new AbortController().signal },
-    { isError: false, value, content: [{ type: 'text', text: 'output' }] },
+  const post = (name, value, meta) => h.emitToolPost(
+    { agent: h.agent, name, callId: `${name}-${JSON.stringify(value)}-${JSON.stringify(meta)}`, args: {}, signal: new AbortController().signal },
+    { isError: false, value, meta, content: [{ type: 'text', text: 'output' }] },
   )
   await post('bash', { exitCode: 0, signal: null })
   await post('grep', { exitCode: 1 }) // no match is not a failure
@@ -3098,8 +3101,13 @@ test('a shell command that exits non-zero, is killed or times out counts as a fa
   await post('bash', { exitCode: null, signal: 'SIGKILL' })
   await post('bash', { exitCode: null, signal: null, timedOut: true })
   await post('pwsh', { exitCode: 2, signal: null })
+  await post('apply_patch', {}, { stopped: false })
+  await post('apply_patch', {}, { stopped: true })
+  await post('job_output', { job: { id: 'j', status: 'completed' } })
   const dumped = JSON.parse((await h.command('dump')).text)
-  assert.deepEqual(dumped.observations.map((item) => item.text), ['bash true', 'bash true', 'bash true', 'pwsh true'])
+  assert.deepEqual(dumped.observations.map((item) => item.text), [
+    'bash true', 'bash true', 'bash true', 'pwsh true', 'apply_patch true', 'job_output true',
+  ])
 })
 
 test('tool-result rules act on what the model finally receives', async () => {

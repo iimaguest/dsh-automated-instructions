@@ -951,6 +951,7 @@ window.__ModuleLoader__.load({
         action === 'ask' ? ' 🛡 Hard gate: synchronously escalates every matching tool call for user approval before dispatch (not coalesced across steps; fail-open on error).' : '',
         action === 'block' ? ' 🛡 Hard gate: synchronously replaces every matching tool result with an error carrying corrective feedback (not coalesced across steps; fail-open on error).' : '',
         rule.trigger?.kind === 'turn-stopping' && action === 'steer' ? ' Continues the same turn before close (tail-appended, preserves prefix KV cache).' : '',
+        rule.trigger?.kind === 'tool-post' && rule.trigger?.onlyErrors && action !== 'block' ? ' Tip: for post-call notes or observations on failures (including timeouts), prefer "When a tool fails" (tool-result).' : '',
         ['prune','compaction'].includes(rule.trigger?.kind) ? ' History replacement can be costly from the first changed token. The rule observes it; it does not cause it.' : '')
     }
 
