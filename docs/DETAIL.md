@@ -217,7 +217,7 @@ Fields: `{{userMessages}}`, `{{compactionSummary}}`, `{{extracts}}`,
 `{{shortConversation}}`, `{{conversationWithTools}}`, `{{conversationWithProgress}}`,
 `{{activeShortConversation}}`, `{{activeConversationWithTools}}`, `{{activeConversationWithProgress}}`,
 `{{compactionPercent}}`, `{{compactionTokens}}`, `{{compactionThreshold}}`, `{{contextWindow}}`,
-`{{step}}`, `{{turn}}`, `{{silentToolSteps}}`, `{{singleToolSteps}}`, `{{lastReply}}`, `{{changedFiles}}`, `{{toolName}}`, `{{toolCallId}}`, `{{toolArgs}}`, `{{toolOutput}}`, `{{toolIsError}}`, `{{occurrence}}`, `{{ruleId}}`,
+`{{step}}`, `{{turn}}`, `{{silentToolSteps}}`, `{{singleToolSteps}}`, `{{lastReply}}`, `{{changedFiles}}`, `{{changedDiffs}}`, `{{toolName}}`, `{{toolCallId}}`, `{{toolArgs}}`, `{{toolOutput}}`, `{{toolIsError}}`, `{{occurrence}}`, `{{ruleId}}`,
 `{{ruleName}}`, `{{now}}`. Unknown placeholders stay visible in the output so a typo is not a
 silent blank.
 
@@ -240,6 +240,7 @@ an envelope is already wrapped.
 
 `{{lastReply}}` is the visible text of the agent's latest message.
 `{{changedFiles}}` lists the paths file tools saved in the current turn.
+`{{changedDiffs}}` renders the before/after diffs from this session's own file-tool saves in the current turn directly from DSH's session log (`meta.diffs` on `edit` / `write` / `apply_patch` plus lazily parsed creation and `str_replace_editor` arguments, covering both native tool results and PTC `tool/ptc-dispatch`). Because it reads only this session's events, it works when git is not initialized and never mixes edits from other concurrent agents or earlier turns. Individual large file diffs and huge multi-file turns are bounded per entry (so one large generated file cannot drown out smaller edits) and capped before spilling through `ctx.spillStore`.
 
 ### `command`
 

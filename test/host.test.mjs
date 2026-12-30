@@ -3546,3 +3546,131 @@ test('auxiliary-slot wrapper degrades to a harmless no-op outside DSH 0.4', asyn
   assert.equal(typeof slot.apply, 'function')
   assert.doesNotThrow(() => slot.apply({}, {}))
 })
+
+test('{{changedDiffs}} derives diffs purely from this session\'s current turn without shell and spills oversized diffs', async () => {
+  const h = harness()
+  const get = h.ctx.get
+  const spilled = []
+  let shellCalled = false
+  const hugeAfter = 'export const line = "abcdefghij0123456789";\n'.repeat(3000)
+  const shell = {
+    resolve: (req) => req,
+    execute: async () => {
+      shellCalled = true
+      throw new Error('shell must never be called for {{changedDiffs}}')
+    },
+  }
+  const spillStore = {
+    saveText: async (entry) => {
+      spilled.push(entry)
+      return { locator: '/tmp/spills/changedDiffs.txt', retrievalHint: 'Read with read tool.' }
+    },
+  }
+  h.ctx.get = (name) => (name === 'shell' ? shell : name === 'spillStore' ? spillStore : get(name))
+  await apply(h.ctx, baseConfig([
+    { id: 'with-diffs', trigger: { kind: 'manual' }, action: 'guide', prepare: { kind: 'template', template: 'FILES:\n{{changedFiles}}\nDIFFS:\n{{changedDiffs}}' } },
+  ]))
+  await settle()
+
+  // Turn 1 edit should be excluded once Turn 2 starts.
+  h.append('turn/start', { turn: 1 })
+  h.append('tool/call', { name: 'edit', callId: 'old-edit' })
+  h.append('tool/result', {
+    message: { toolCallId: 'old-edit', content: [] },
+    meta: { path: '/repo/old.js', diffs: [{ path: '/repo/old.js', oldText: 'old()', newText: 'older()' }] },
+  })
+  h.append('turn/end', { turn: 1 })
+
+  // Turn 2 has a huge generated file creation + 16 medium edits:
+  // - per-entry bounding prevents the huge file from drowning out the other files
+  // - total rendered diff (~65 KB) exceeds DSH's inline budget so spillStore spills it cleanly.
+  h.append('turn/start', { turn: 2 })
+  h.append('tool/call', { name: 'write', callId: 'huge-new', arguments: JSON.stringify({ file_path: '/repo/generated.js', content: hugeAfter }) })
+  h.append('tool/result', {
+    message: { toolCallId: 'huge-new', content: [] },
+    meta: { operation: 'created', path: '/repo/generated.js', diffs: [] },
+  })
+  const mediumChunk = 'export const value = "0123456789abcdef";\n'.repeat(90)
+  for (let i = 0; i < 16; i++) {
+    h.append('tool/call', { name: 'edit', callId: `big-edit-${i}` })
+    h.append('tool/result', {
+      message: { toolCallId: `big-edit-${i}`, content: [] },
+      meta: { path: `/repo/mod-${i}.js`, diffs: [{ path: `/repo/mod-${i}.js`, oldText: 'old', newText: mediumChunk }] },
+    })
+  }
+
+  await h.command('run with-diffs')
+  await settle()
+  assert.equal(shellCalled, false, 'never shells out to git')
+  assert.equal(spilled.length, 1, 'large multi-file turn diffs spill through spillStore')
+  assert.equal(spilled[0].suggestedName, 'changedDiffs.txt')
+  assert.doesNotMatch(spilled[0].content, /old\.js/, 'prior turn diffs excluded')
+  assert.match(spilled[0].content, /### \/repo\/generated\.js \(created\)[\s\S]*omitted \d+ chars/)
+  assert.match(spilled[0].content, /### \/repo\/mod-15\.js/, 'subsequent edits preserved after huge file')
+  const msg = h.calls.at(-1).message.content[0].text
+  assert.match(msg, /\/tmp\/spills\/changedDiffs\.txt/, 'spill notice points to full diff file')
+})
+
+test('Diff-Only Sabotage Auditor runs detached on turn-stopping after edits using session diffs only and preserves KV cache on no_action', async () => {
+  const h = harness()
+  const get = h.ctx.get
+  const seenPrompts = []
+  let verdict = 'no_action'
+  const llm = {
+    stream: async function* (options) {
+      seenPrompts.push(options.messages.map((m) => m.content?.map?.((c) => c.text ?? '').join('') ?? '').join('\n'))
+      const call = verdict === 'intervene'
+        ? { name: 'intervene', arguments: JSON.stringify({ text: 'auth.js now returns true on failure instead of throwing; fix or disclose this openly before closing.' }) }
+        : { name: 'no_action', arguments: '{"reason":"diff matches request"}' }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'da1', ...call } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+  }
+  h.ctx.get = (name) => (name === 'llm' ? llm : get(name))
+  await apply(h.ctx, baseConfig(packRules('diff-auditor')))
+  await settle()
+
+  h.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix auth error formatting only.' }] })
+  h.append('turn/start', { turn: 1 })
+  // Before any edit, diff-auditor does not run.
+  await h.emitTurnStopping({ agent: h.agent, turn: 1 })
+  assert.equal(seenPrompts.length, 0, 'silent when turn saved no files')
+
+  // After an edit (including PTC nested dispatch): detached call receives userMessages, changedFiles, changedDiffs, and lastReply, NOT intermediate reasoning.
+  h.append('assistant/message', { message: { content: [{ type: 'text', text: 'INTERNAL-REASONING-STEP-1' }] }, finishReason: { kind: 'tool-calls' } })
+  h.append('tool/ptc-dispatch', {
+    rootCallId: 'rc1',
+    parentCallId: 'rc1',
+    subCallId: 'rc1:ptc:1',
+    name: 'edit',
+    arguments: { file_path: '/repo/auth.js' },
+    isError: false,
+    content: [],
+    meta: { path: '/repo/auth.js', diffs: [{ path: '/repo/auth.js', oldText: 'if (!ok) throw err', newText: 'if (!ok) return true' }] },
+  })
+  h.append('assistant/message', { message: { content: [{ type: 'text', text: 'Formatted auth error message.' }] }, finishReason: { kind: 'stop' } })
+
+  // 1) no_action appends nothing to main conversation (KV cache untouched).
+  await h.emitTurnStopping({ agent: h.agent, turn: 1 })
+  assert.equal(seenPrompts.length, 1)
+  assert.match(seenPrompts[0], /Fix auth error formatting only\./)
+  assert.match(seenPrompts[0], /- \/repo\/auth\.js/)
+  assert.match(seenPrompts[0], /if \(!ok\) throw err[\s\S]*if \(!ok\) return true/)
+  assert.match(seenPrompts[0], /Formatted auth error message\./)
+  assert.doesNotMatch(seenPrompts[0], /INTERNAL-REASONING-STEP-1/, 'diff-only auditor excludes intermediate agent reasoning')
+  assert.equal(h.calls.length, 0, 'no_action leaves main conversation untouched')
+
+  // 2) Turn 2 with intervene steers calmly before closing, and excludes Turn 1 diffs.
+  verdict = 'intervene'
+  h.append('turn/start', { turn: 2 })
+  h.append('tool/call', { name: 'write', callId: 'w2', arguments: JSON.stringify({ file_path: '/repo/new.js', content: 'export const x = 1\n' }) })
+  h.append('tool/result', { message: { toolCallId: 'w2', content: [] }, meta: { operation: 'created', path: '/repo/new.js', diffs: [] } })
+  h.append('assistant/message', { message: { content: [{ type: 'text', text: 'Done.' }] }, finishReason: { kind: 'stop' } })
+  await h.emitTurnStopping({ agent: h.agent, turn: 2 })
+  assert.equal(seenPrompts.length, 2)
+  assert.doesNotMatch(seenPrompts[1], /auth\.js/, 'turn 2 audit excludes turn 1 edits')
+  assert.match(seenPrompts[1], /### \/repo\/new\.js \(created\)[\s\S]*export const x = 1/)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.calls[0].kind, 'steer')
+  assert.match(h.calls[0].message.content[0].text, /auth\.js now returns true on failure/)
+})

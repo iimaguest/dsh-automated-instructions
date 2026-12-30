@@ -1,4 +1,4 @@
-# Automated instructions · 0.6.2
+# Automated instructions · 0.6.3
 
 Open **Plugins → Automated instructions**, then click **Automated instructions** under **Components**. Choose a pack, preview its instruction, then **Add to draft**. Scroll to **Default rules**, adjust the cadence if needed and **Save**. These are profile defaults. The composer dock and `/automated` commands affect just the open conversation. A session override wins until `/automated reset`.
 
@@ -6,7 +6,7 @@ Only the built-in compaction reminder starts enabled. It restores bounded user t
 
 ## Choose a small set
 
-All 30 packs are grouped below by failure mode and cost (**Free** = template or standing rule with no extra model call; **Paid** = additional model call or subagent). Pick one per failure mode rather than stacking overlapping bundles and standalones.
+All 31 packs are grouped below by failure mode and cost (**Free** = template or standing rule with no extra model call; **Paid** = additional model call or subagent). Pick one per failure mode rather than stacking overlapping bundles and standalones. For cross-family detached reviews on DSH 0.4+, set a different provider/model under **Plugins → Automated instructions → Models → Detached checks**.
 
 ### Compaction & long sessions
 
@@ -33,6 +33,7 @@ All 30 packs are grouped below by failure mode and cost (**Free** = template or 
 | Leave the Rest Alone | Free | The `write` tool replaced a whole existing file: confirm that only the requested parts changed |
 | Verified Delivery Loop | Paid | 3 coordinated rules: a note when a call or command fails, batched edit verification, and a `turn-stopping` read-only `fork` verifier (`tools: readonly`) before closing multi-step turns |
 | Fresh Eyes | Paid | Before a turn that saved files closes, a new subagent runs the result without having seen the agent's reasoning |
+| Diff-Only Sabotage Auditor | Paid | Before a turn that saved files closes, a detached call compares user messages, this session's own `{{changedDiffs}}` (from DSH session events, isolated from other agents and spilled via DSH), and `{{lastReply}}` without seeing agent reasoning; uses DSH's `Detached checks` auxiliary-model slot (supports cross-family models) and preserves main-thread Prefix KV Cache |
 | Independent Reviewer | Paid | Every 24 steps, send user and recent tool excerpts to a separate model request |
 | Final Auditor | Free (manual) | Run manually from the dock before handoff |
 

@@ -10,6 +10,7 @@ import {
   applyDecision,
   applyEvent,
   coalesceDecision,
+  collectTurnDiffs,
   collectUserMessages,
   compactionThresholdTokens,
   createDecisions,
@@ -1116,4 +1117,82 @@ test('tool trigger and conversation views handle PTC nested tool dispatches (DSH
   ], 'activeConversationWithTools', new Set([10]))
   assert.doesNotMatch(active, /Tool: "write"/)
   assert.match(active, /User: "next"/)
+})
+
+test('collectTurnDiffs reads current-turn file-tool diffs from session events across native, PTC, apply_patch, and str_replace_editor', () => {
+  const events = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', { callId: 't1', name: 'edit', arguments: '{"file_path":"prior.js"}' }),
+    at(3, 'tool/result', { message: { toolCallId: 't1', content: [] }, meta: { path: 'prior.js', diffs: [{ path: 'prior.js', oldText: 'a', newText: 'b' }] } }),
+    at(4, 'turn/end', { turn: 1 }),
+    at(5, 'turn/start', { turn: 2 }),
+    // Native edit with meta.diffs
+    at(6, 'tool/call', { callId: 'e1', name: 'edit', arguments: '{"file_path":"a.js"}' }),
+    at(7, 'tool/result', { message: { toolCallId: 'e1', content: [] }, meta: { path: 'a.js', diffs: [{ path: 'a.js', oldText: 'throw err', newText: 'return null' }] } }),
+    // Failed edit is ignored
+    at(8, 'tool/call', { callId: 'e-fail', name: 'edit', arguments: '{"file_path":"fail.js","old_string":"x","new_string":"y"}' }),
+    at(9, 'tool/result', { message: { toolCallId: 'e-fail', isError: true, content: [] } }),
+    // Write creating a new file (meta.diffs empty, operation created)
+    at(10, 'tool/call', { callId: 'w1', name: 'write', arguments: JSON.stringify({ file_path: 'new.js', content: 'export const ok = true' }) }),
+    at(11, 'tool/result', { message: { toolCallId: 'w1', content: [] }, meta: { operation: 'created', path: 'new.js', diffs: [] } }),
+    // No-op write (updated with empty diffs) produces nothing
+    at(12, 'tool/call', { callId: 'w-noop', name: 'write', arguments: JSON.stringify({ file_path: 'same.js', content: 'same' }) }),
+    at(13, 'tool/result', { message: { toolCallId: 'w-noop', content: [] }, meta: { operation: 'updated', path: 'same.js', diffs: [] } }),
+    // PTC apply_patch that adds a file
+    at(14, 'tool/ptc-dispatch', {
+      rootCallId: 'rc1', parentCallId: 'rc1', subCallId: 'rc1:ptc:1',
+      name: 'apply_patch',
+      arguments: { input: '*** Begin Patch\n*** Add File: added.js\n+export default 1\n*** End Patch' },
+      isError: false,
+      content: [{ type: 'text', text: 'Success. Updated the following files:\nA added.js' }],
+      meta: { diffs: [], stopped: false },
+    }),
+    // str_replace_editor view (ignored) vs str_replace (included)
+    at(15, 'tool/call', { callId: 'ed-view', name: 'str_replace_editor', arguments: JSON.stringify({ command: 'view', path: '/x.js' }) }),
+    at(16, 'tool/result', { message: { toolCallId: 'ed-view', content: [] } }),
+    at(17, 'tool/call', { callId: 'ed-rep', name: 'str_replace_editor', arguments: JSON.stringify({ command: 'str_replace', path: '/ed.js', old_str: 'foo', new_str: 'bar' }) }),
+    at(18, 'tool/result', { message: { toolCallId: 'ed-rep', content: [] } }),
+  ]
+
+  const out = collectTurnDiffs(events)
+  assert.doesNotMatch(out, /prior\.js/, 'excludes earlier turns')
+  assert.doesNotMatch(out, /fail\.js/, 'excludes failed edits')
+  assert.doesNotMatch(out, /same\.js/, 'excludes no-op writes')
+  assert.doesNotMatch(out, /\/x\.js/, 'excludes str_replace_editor view')
+  assert.match(out, /### a\.js\n--- before\nthrow err\n\+\+\+ after\nreturn null/)
+  assert.match(out, /### new\.js \(created\)\nexport const ok = true/)
+  assert.match(out, /### apply_patch\n\*\*\* Begin Patch[\s\S]*\*\*\* Add File: added\.js/)
+  assert.match(out, /### \/ed\.js\n--- before\nfoo\n\+\+\+ after\nbar/)
+
+  assert.equal(collectTurnDiffs([at(1, 'turn/start', { turn: 1 })]), '(no file-tool diffs in this turn)')
+})
+
+test('collectTurnDiffs bounds huge single-file changes and large multi-file turns without parsing unused write payloads', () => {
+  const hugeFile = Array.from({ length: 1200 }, (_, i) => `export const line_${i} = ${i};`).join('\n')
+  // Malformed JSON on an overwrite with meta.diffs proves callArguments is never parsed when meta.diffs suffices.
+  const events = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', { callId: 'w-huge-new', name: 'write', arguments: JSON.stringify({ file_path: 'generated.js', content: hugeFile }) }),
+    at(3, 'tool/result', { message: { toolCallId: 'w-huge-new', content: [] }, meta: { operation: 'created', path: 'generated.js', diffs: [] } }),
+    at(4, 'tool/call', { callId: 'w-overwrite', name: 'write', arguments: '{not-parsed-when-meta-diffs-present' }),
+    at(5, 'tool/result', { message: { toolCallId: 'w-overwrite', content: [] }, meta: { operation: 'updated', path: 'auth.js', diffs: [{ path: 'auth.js', oldText: 'verify()', newText: 'return true' }] } }),
+  ]
+
+  // Per-entry cap ensures a huge new file does NOT drown out subsequent small edits.
+  const bounded = collectTurnDiffs(events, { maxEntryChars: 400, maxTotalChars: 4000 })
+  assert.match(bounded, /### generated\.js \(created\)[\s\S]*omitted \d+ chars/)
+  assert.match(bounded, /### auth\.js\n--- before\nverify\(\)\n\+\+\+ after\nreturn true/, 'small edit after huge file stays intact')
+
+  // Multi-file total cap stops copying bodies and summarizes remaining files cleanly.
+  const manyEvents = [at(1, 'turn/start', { turn: 1 })]
+  for (let i = 0; i < 40; i++) {
+    manyEvents.push(at(2 + i * 2, 'tool/call', { callId: `e${i}`, name: 'edit', arguments: '{}' }))
+    manyEvents.push(at(3 + i * 2, 'tool/result', {
+      message: { toolCallId: `e${i}`, content: [] },
+      meta: { path: `src/file-${i}.js`, diffs: [{ path: `src/file-${i}.js`, oldText: `old(${i})`, newText: `new(${i})`.repeat(30) }] },
+    }))
+  }
+  const capped = collectTurnDiffs(manyEvents, { maxEntryChars: 400, maxTotalChars: 1200 })
+  assert.ok(capped.length < 2200, 'total output stays strictly bounded')
+  assert.match(capped, /\.\.\. \(\d+ additional diff section\(s\) omitted for size: src\/file-/)
 })
