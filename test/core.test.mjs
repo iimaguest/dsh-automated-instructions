@@ -1055,4 +1055,5 @@ test('normalizeRule rejects unknown fields and typos instead of silently widenin
   assert.throws(() => normalizeRule({ id: 'r', trigger: { kind: 'steps' }, prepare: { kind: 'template', template: 'hi', extra: 1 } }), /prepare\.extra: unknown field/)
   assert.throws(() => normalizeRule({ id: 'r', trigger: { kind: 'steps' }, prepare: tmpl, coalesce: { everyStep: 2 } }), /coalesce\.everyStep: unknown field/)
   assert.throws(() => normalizeRule({ id: 'r', trigger: { kind: 'steps' }, prepare: tmpl, typo: true }), /rules\[0\]\.typo: unknown field/)
+  assert.throws(() => normalizeRule({ id: 'r', trigger: { kind: 'spill' }, prepare: tmpl }), /'spill' was removed.*tool-result.*partial/)
 })

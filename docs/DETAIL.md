@@ -106,7 +106,6 @@ occurrence fires once per session.
 | `step-tools` | `atLeast` or `atMost` | either configured threshold matches | `step:<n>:tools` |
 | `silent-tools` | `every` (default 5) | consecutive tool-calling steps with no visible text hit a multiple | `silent-tools:<step>` |
 | `single-tools` | `every` (default 5) | consecutive steps with exactly one tool call hit a multiple | `single-tools:<step>` |
-| `spill` | — | the agent gets less than the tool returned, for example because DSH saved a long result to a file | `spill:<callId>` |
 | `file` | `prefix?`, `first?` | a file tool writes a path under `prefix`; with `first`, only the first such save of each turn | `file:<callId>` |
 | `approval` | `on: 'asked' \| 'denied'` | the approval event happens | `approval:<seq>` |
 | `retry` | — | an `llm/retry` is committed | `retry:<seq>` |
@@ -641,7 +640,7 @@ and is used verbatim by the settings page's rule cards and by the dock:
 | box | controls | rule keys |
 | --- | --- | --- |
 | Name | text; blank → first six words of the message | `name` |
-| When | grouped menu of the 32 trigger kinds (*Only when I run it*, *Progress*, *Conversation events*, *Tools and files*, *Agents*), including live seams (`turn-stopping`, `tool-pre`, `tool-post`), showing only the inputs that kind needs (`TRIGGERS[].params`: number, minutes, text with tool suggestions, select, boolean, checkboxes) | `trigger` |
+| When | grouped menu of the 31 trigger kinds (*Only when I run it*, *Progress*, *Conversation events*, *Tools and files*, *Agents*), including live seams (`turn-stopping`, `tool-pre`, `tool-post`), showing only the inputs that kind needs (`TRIGGERS[].params`: number, minutes, text with tool suggestions, select, boolean, checkboxes) | `trigger` |
 | Then | radio cards: Leave a note (`guide`), Steer at next step (`steer`), Keep in context (`stand`), Compact at safe boundary (`compact`), Record note only (`observe`), plus in-seam Deny tool call (`deny`) / Ask approval (`ask`) on `tool-pre` and Block tool result (`block`) on `tool-post` | `action` |
 | Message | textarea; insert buttons for the variables; *Mark it as an automatic reminder* | `prepare.template` / `prepare.prompt`, `wrapper` |
 | More options | cadence; who writes the message (template / command / prefix / detached / pre-compaction / spawn / fork); subagent toolset (`inherit` / `readonly` / `none` / custom) for `spawn` and `fork`; extracts and time limit for model-written rules; on/off; on trial | `coalesce`, `prepare`, `requires`, `enabled`, `trial` |

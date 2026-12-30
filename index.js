@@ -705,12 +705,11 @@ export async function apply(ctx, rawConfig) {
     const failed = toolOutcome('failed', call)
     for (const rule of [...record.rules]) {
       const { kind, name: only, outcome = 'failed' } = rule.trigger
+      if (kind !== 'tool-result') continue
       if (nested && outcome !== 'overwrote') continue
-      const due = kind === 'spill' ? withheld
-        : kind === 'tool-result' && (only === undefined || only === call.name) && toolOutcome(outcome, call)
-      if (!due) continue
+      if ((only !== undefined && only !== call.name) || !toolOutcome(outcome, call)) continue
       const text = promptOf(rule.prepare)
-      void host.fire(record, rule, kind === 'spill' ? `spill:${exec.callId}` : `tool-result:${outcome}:${exec.callId}`, {
+      void host.fire(record, rule, `tool-result:${outcome}:${exec.callId}`, {
         tool: {
           name: call.name,
           callId: String(exec.callId ?? ''),

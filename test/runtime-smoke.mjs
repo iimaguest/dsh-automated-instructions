@@ -222,7 +222,6 @@ try {
     const note = (outcome) => ({ id: outcome, trigger: { kind: 'tool-result', outcome }, action: 'guide', prepare: { kind: 'template', template: `outcome-${outcome} {{toolName}}` } })
     const outcomeRules = [
       note('failed'), note('partial'), note('empty'), note('overwrote'),
-      { id: 'spilled', trigger: { kind: 'spill' }, action: 'guide', prepare: { kind: 'template', template: 'outcome-spilled' } },
       { id: 'gate', trigger: { kind: 'tool-pre', name: 'bash', match: 'gated-command' }, action: 'deny', prepare: { kind: 'template', template: 'gate-marker' } },
       { id: 'reviewed', trigger: { kind: 'tool-pre', name: 'bash', match: 'reviewed-command' }, action: 'deny', prepare: { kind: 'spawn', prompt: 'review-prompt' } },
     ]
@@ -301,8 +300,8 @@ try {
     const last = requests5.filter(r => r.root).at(-1).messages
     const seen = JSON.stringify(last).match(/outcome-[a-z]+(?: (?:bash|glob|grep|write|job_output|read|apply_patch))?/g)
     assert.deepEqual(seen, [
-      'outcome-failed bash', 'outcome-partial bash', 'outcome-spilled', 'outcome-empty glob', 'outcome-overwrote write',
-      'outcome-partial grep', 'outcome-spilled', 'outcome-failed apply_patch', 'outcome-failed job_output',
+      'outcome-failed bash', 'outcome-partial bash', 'outcome-empty glob', 'outcome-overwrote write',
+      'outcome-partial grep', 'outcome-failed apply_patch', 'outcome-failed job_output',
     ], 'each outcome is noted once, and output that only mentions one is not')
     const results5 = readFileSync(join(tmp5, 'results5.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
     const cut = results5.find((r) => r.name === 'grep' && r.args.path === 'quotes.txt')

@@ -3102,7 +3102,7 @@ test('a shell command that exits non-zero, is killed or times out counts as a fa
   assert.deepEqual(dumped.observations.map((item) => item.text), ['bash true', 'bash true', 'bash true', 'pwsh true'])
 })
 
-test('tool-result and spill rules act on what the model finally receives', async () => {
+test('tool-result rules act on what the model finally receives', async () => {
   const h = harness()
   const rule = (id, trigger, everySteps = 1) => ({ id, trigger, action: 'guide', prepare: { kind: 'template', template: `${id} {{toolName}} {{toolIsError}}` }, coalesce: { everySteps } })
   const jobs = { get: (id, caller) => ({ id, status: 'completed', exitCode: caller === 'session-1' ? 4 : 0 }) }
@@ -3112,7 +3112,6 @@ test('tool-result and spill rules act on what the model finally receives', async
     rule('failed', { kind: 'tool-result' }),
     rule('partial', { kind: 'tool-result', outcome: 'partial' }),
     rule('empty', { kind: 'tool-result', outcome: 'empty', name: 'grep' }),
-    rule('spilled', { kind: 'spill' }),
   ]))
   await settle()
   const text = (value) => [{ type: 'text', text: value }]
@@ -3124,16 +3123,16 @@ test('tool-result and spill rules act on what the model finally receives', async
     await h.emitToolPost(exec, result)
     h.emit('tools/result', exec, { ...result, content: final })
     await settle()
-    return h.calls.slice(before).map((call) => call.message.content[0].text.match(/(?:failed|partial|empty|spilled) \w+ (?:true|false)/g).join(', '))
+    return h.calls.slice(before).map((call) => call.message.content[0].text.match(/(?:failed|partial|empty) \w+ (?:true|false)/g).join(', '))
   }
   const notice = '\n\n(Omitted 90 bytes. Full formatted result stored at: /tmp/x. Read it.)'
   const long = 'a'.repeat(100)
 
   assert.deepEqual(await run('bash', { value: { exitCode: 2 }, content: text('boom') }), ['failed bash true'])
   assert.deepEqual(await run('job_output', { value: { job: { id: 'j', status: 'completed', detail: 'exit code: 4' } }, content: text('') }), ['failed job_output true'])
-  assert.deepEqual(await run('web_fetch', { value: {}, content: text(long) }, text(`aaaaa${notice}`)), ['partial web_fetch false, spilled web_fetch false'], 'one message for both rules')
+  assert.deepEqual(await run('web_fetch', { value: {}, content: text(long) }, text(`aaaaa${notice}`)), ['partial web_fetch false'], 'withheld output fires tool-result partial')
   assert.deepEqual(await run('grep', { value: { matches: [] }, content: text('No matches found') }), ['empty grep false'])
-  assert.deepEqual(await run('view', { value: {}, content: [...text('t'), { type: 'image' }] }, text('t\n[image]')), ['partial view false, spilled view false'], 'a dropped image is withheld output')
+  assert.deepEqual(await run('view', { value: {}, content: [...text('t'), { type: 'image' }] }, text('t\n[image]')), ['partial view false'], 'a dropped image is withheld output')
 
   // Text that only mentions these outcomes, a longer final text, and calls that never reached the model.
   assert.deepEqual(await run('read', { value: {}, content: text(`docs quote it${notice}`) }), [])

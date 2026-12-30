@@ -55,7 +55,6 @@ window.__ModuleLoader__.load({
     }
     case 'silent-tools': return `After every ${t.every ?? 5} silent tool ${(t.every ?? 5) === 1 ? 'step' : 'steps'}`
     case 'single-tools': return `After every ${t.every ?? 5} steps in a row with one tool call each`
-    case 'spill': return 'When a tool result is shortened'
     case 'file': {
       const where = t.prefix ? ` under ${t.prefix}` : ''
       return t.first ? `When a turn saves its first file${where}` : `When a file${where} is saved`
@@ -461,11 +460,6 @@ window.__ModuleLoader__.load({
         value: 'single-tools', group: 'Tools and files', label: 'After consecutive steps with one tool call each',
         hint: 'Counts steps in a row that made exactly one tool call. Resets when a step makes several, or none, and at a new turn. A program call does not count.',
         params: [{ key: 'every', kind: 'number', label: 'Every', unit: 'such steps', min: 1, max: 10000, def: 5 }],
-      },
-      {
-        value: 'spill', group: 'Tools and files', label: 'When a tool result is shortened',
-        hint: 'Runs when the agent gets less than the tool returned, for example because DSH saved a long result to a file.',
-        params: [],
       },
       {
         value: 'file', group: 'Tools and files', label: 'When a file is saved',
