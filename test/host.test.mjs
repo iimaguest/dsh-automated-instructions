@@ -4028,3 +4028,76 @@ test('Cache Keep-Warm pause and resume in the same idle stretch does not skip th
     Date.now = realNow
   }
 })
+
+test('steer rule firing at turn/end while agent is still running waits for idle, wakes cleanly, and counts against maxAutoTurns', async () => {
+  const h = harness()
+  await apply(h.ctx, {
+    ...baseConfig([
+      {
+        id: 'continue-max',
+        name: 'Continue truncated output',
+        enabled: true,
+        action: 'steer',
+        trigger: { kind: 'turn-reasons', reasons: ['max-tokens'] },
+        prepare: { kind: 'template', template: 'Continue cleanly.' },
+        coalesce: { everySteps: 1 },
+      },
+    ]),
+    maxAutoTurns: 1,
+  })
+  await settle()
+
+  // Simulate real DSH agent-loop ordering: turn/end commits while agent.status is still 'running'.
+  h.agent.status = 'running'
+  h.append('turn/start', { turn: 1 })
+  h.append('step/start', { turn: 1, step: 1 })
+  h.append('step/end', { turn: 1, step: 1 })
+  h.append('turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
+  await settle()
+
+  // Must NOT send while still running after turn/end (DSH would queue without waking).
+  assert.equal(h.calls.length, 0, 'outbox held while agent.status is still running after turn/end')
+
+  // Transitioning to idle flushes synchronously and wakes the idle agent, counting against maxAutoTurns.
+  h.agent.status = 'idle'
+  h.emit('agent/status', { agent: h.agent, status: 'idle' })
+  assert.equal(h.calls.length, 1, 'flushed synchronously on agent/status idle')
+  assert.equal(h.calls[0].kind, 'steer')
+  assert.equal(h.calls[0].message.source.wokeIdle, true)
+
+  // Second max-tokens turn hits maxAutoTurns=1 -> softened to inject immediately.
+  h.agent.status = 'running'
+  h.append('turn/start', { turn: 2 })
+  h.append('step/start', { turn: 2, step: 1 })
+  h.append('step/end', { turn: 2, step: 1 })
+  h.append('turn/end', { turn: 2, reason: { kind: 'max-tokens' } })
+  await settle()
+  assert.equal(h.calls.length, 2)
+  assert.equal(h.calls[1].kind, 'inject', 'wake budget enforced and softened to inject')
+  assert.equal(h.calls[1].message.source.wokeIdle, false)
+
+  // If a queued user message opens turn 3 immediately without ever going idle, a held waking outbox still flushes on turn/start.
+  const h2 = harness()
+  await apply(h2.ctx, baseConfig([
+    {
+      id: 'continue-max',
+      name: 'Continue truncated output',
+      enabled: true,
+      action: 'steer',
+      trigger: { kind: 'turn-reasons', reasons: ['max-tokens'] },
+      prepare: { kind: 'template', template: 'Continue cleanly.' },
+      coalesce: { everySteps: 1 },
+    },
+  ]))
+  await settle()
+  h2.agent.status = 'running'
+  h2.append('turn/start', { turn: 1 })
+  h2.append('step/start', { turn: 1, step: 1 })
+  h2.append('step/end', { turn: 1, step: 1 })
+  h2.append('turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
+  await settle()
+  assert.equal(h2.calls.length, 0)
+  h2.append('turn/start', { turn: 2 })
+  await settle()
+  assert.equal(h2.calls.length, 1, 'held outbox flushed when next turn started directly')
+})

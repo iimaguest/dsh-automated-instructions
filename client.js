@@ -718,7 +718,8 @@ window.__ModuleLoader__.load({
       const prepare = { ...rule.prepare }
       if (next.length > 0) prepare.extracts = next
       else delete prepare.extracts
-      if (next.length && !prepare.prompt.includes('{{extracts}}')) prepare.prompt += '\n{{extracts}}'
+      const prompt = typeof prepare.prompt === 'string' ? prepare.prompt : ''
+      if (next.length && !prompt.includes('{{extracts}}')) prepare.prompt = `${prompt}${prompt ? '\n' : ''}{{extracts}}`
       return { ...rule, prepare }
     }
 
@@ -754,7 +755,9 @@ window.__ModuleLoader__.load({
     /** What is missing before this rule can be saved, in one sentence. */
     function ruleProblem(rule) {
       const message = messageOf(rule).trim()
-      if (message === '') return rule.prepare?.kind === 'command' ? 'Write the command first.' : 'Write the message first.'
+      if (message === '' && rule.prepare?.kind !== 'warmup') {
+        return rule.prepare?.kind === 'command' ? 'Write the command first.' : 'Write the message first.'
+      }
       const trigger = rule.trigger ?? {}
       if (trigger.kind === 'always' && (actionKey(rule) !== 'stand' || rule.prepare?.kind !== 'template')) {
         return 'For the whole session needs Keep in context and a fixed text.'
@@ -795,8 +798,10 @@ window.__ModuleLoader__.load({
     function finalizeRule(rule) {
       const next = clone(rule)
       const message = messageOf(next).trim()
-      if (!(next.name ?? '').trim()) next.name = titleFrom(message)
-      if (message !== messageOf(next)) {
+      if (!(next.name ?? '').trim()) next.name = message ? titleFrom(message) : (next.prepare?.kind === 'warmup' ? 'Cache Keep-Warm' : '')
+      if (next.prepare?.kind === 'warmup' && message === '') {
+        delete next.prepare.prompt
+      } else if (message !== messageOf(next)) {
         const trimmed = withMessage(next, message)
         next.prepare = trimmed.prepare
       }
@@ -1093,6 +1098,7 @@ window.__ModuleLoader__.load({
       const reminder = reminderOn(rule)
       const isTemplate = preparer === 'template'
       const isCommand = preparer === 'command'
+      const isWarmup = preparer === 'warmup'
       const pid = (name) => `${idPrefix}-${name}`
       const gap = compact ? 8 : 10
 
@@ -1275,8 +1281,8 @@ window.__ModuleLoader__.load({
               ]),
             ) : null,
             !isTemplate ? h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 12px' } },
-              isCommand ? null : h('span', { style: { color: MUTED } }, 'Include at {{extracts}}:'),
-              isCommand ? null : EXTRACTS.map(([extractKey, label]) => h('label', { key: extractKey, style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
+              isCommand || isWarmup ? null : h('span', { style: { color: MUTED } }, 'Include at {{extracts}}:'),
+              isCommand || isWarmup ? null : EXTRACTS.map(([extractKey, label]) => h('label', { key: extractKey, style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
                 h('input', {
                   type: 'checkbox', disabled,
                   checked: (rule.prepare.extracts ?? []).includes(extractKey),

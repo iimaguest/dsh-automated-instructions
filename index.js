@@ -825,6 +825,15 @@ export async function apply(ctx, rawConfig) {
     if (!record || record.skipped) return
     if (nextStatus === 'idle') {
       void host.drainCompaction(record, 'idle')
+      // Flush synchronously before kick() resolves activityDone so a waking
+      // steer replaces activityDone in-band (works in both Web and headless).
+      if (record.outbox.length > 0 && record.compactQueue.length === 0 && !record.compacting) {
+        try {
+          host.flushOutbox(record)
+        } catch (error) {
+          log.warn(`Automation inbox rejected a batch on idle: ${String(error)}`)
+        }
+      }
     } else if (nextStatus === 'running') {
       const cancelled = record.compactQueue.filter((job) => job.midTurnTurn === null)
       if (cancelled.length > 0) {

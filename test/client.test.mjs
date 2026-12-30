@@ -540,6 +540,46 @@ test('dock shows a visible Warm-up on badge and notice when Cache Keep-Warm is e
   const expanded = await openDock(Dock, warmProps)
   assert.match(textOf(expanded), /Cache warm-up is armed for this session/)
 })
+
+test('warmup rule without prompt does not block saving settings, and editor hides extracts checkboxes for warmup', async () => {
+  states = []
+  refs = []
+  effects = []
+  const promptlessWarmup = {
+    id: 'warm-no-prompt',
+    name: 'Warmup default prompt',
+    enabled: true,
+    action: 'observe',
+    trigger: { kind: 'idle', afterMinutes: 4, maxPings: 3, minTokens: 50000 },
+    prepare: { kind: 'warmup', maxTokens: 16, timeoutMs: 30000 },
+    coalesce: { everySteps: 1 },
+  }
+  const settings = settingsHarness({ view: { value: { rules: [promptlessWarmup], maxAutoTurns: 3, logFirings: false, agentTool: true } } })
+  mount(undefined, settings)
+  const Card = settings.registered[0].value
+  const props = {
+    view: 'page',
+    form: settings.form,
+    useFormMirror: () => settings.configForms.describe().getSnapshot(),
+  }
+  let tree = await renderLoop(Card, props)
+  // Expand the promptless warmup rule: extracts checkboxes must NOT appear, and Save must NOT be blocked.
+  const expandBtn = find(tree, (node) => node.props?.title === 'Edit rule')
+  assert.ok(expandBtn, 'edit button exists for warmup rule')
+  expandBtn.props.onClick()
+  tree = await renderLoop(Card, props)
+  assert.doesNotMatch(textOf(tree), /Include at \{\{extracts\}\}/, 'extracts checkboxes hidden for warmup preparer')
+  assert.doesNotMatch(textOf(tree), /Write the message first/, 'promptless warmup rule is valid')
+  // Edit an unrelated setting (maxAutoTurns) and click Save — must succeed cleanly!
+  const wakeInput = find(tree, (node) => node.props?.id === 'automated-maxAutoTurns')
+  wakeInput.props.onChange({ target: { value: '5' } })
+  tree = await renderLoop(Card, props)
+  const saveBtn = find(tree, (node) => node.type === 'button' && textOf(node) === 'Save')
+  assert.ok(saveBtn && !saveBtn.props.disabled, 'Save is enabled even with a promptless warmup rule in the draft')
+  saveBtn.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(settings.writes.length, 1, 'unrelated settings save succeeded')
+})
 test('adding a rule from the dock sends a finished rule, never typed JSON', async () => {
   states = []
   refs = []

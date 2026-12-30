@@ -350,8 +350,20 @@ test('reminder list keeps first and last under the cap', () => {
   const body = renderUserMessageList(items)
   assert.ok(body.length <= 24000, `expected <= 24000, got ${body.length}`)
   assert.match(body, /user messages omitted/)
-  assert.ok(body.startsWith('- step 0:'))
-  assert.ok(body.includes('step 399'))
+  assert.ok(body.startsWith('- turn 1, step 0:'))
+  assert.ok(body.includes('turn 1, step 399'))
+
+  // Multi-turn messages all at step 1 carry distinct turn labels.
+  const multi = renderUserMessageList([
+    { seq: 1, turn: 1, step: 1, text: 'first', omitted: 0, shadowed: true },
+    { seq: 2, turn: 2, step: 1, text: 'second', omitted: 0, shadowed: true },
+    { seq: 3, turn: 3, step: 1, text: 'third', omitted: 0, shadowed: false },
+  ])
+  assert.equal(multi, [
+    '- turn 1, step 1 [shadowed]: first',
+    '- turn 2, step 1 [shadowed]: second',
+    '- turn 3, step 1: third',
+  ].join('\n'))
 })
 
 test('coalescing delays to the next eligible step', () => {
