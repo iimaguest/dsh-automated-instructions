@@ -420,7 +420,7 @@ try {
   }
 
   // Third headless pass: verify live automated_settings in flight — control-plane
-  // immunity (apply_pack('safety-guardrails') does not self-block on BEGIN PRIVATE KEY),
+  // immunity (apply_pack('safety-guardrails') does not self-block on PRIVATE KEY-----),
   // session scope default (skips operator-only ask rules, activates block rule live
   // for ordinary tools), and 100% Prefix KV Cache preservation.
   const tmp3 = mkdtempSync(join(root, 'dsh-automated-tool-'))
@@ -489,7 +489,7 @@ try {
     assert.ok(step2Text.includes('apply_pack [session]: wrote rules'), 'apply_pack succeeded in session scope without self-blocking')
     assert.ok(step2Text.includes('pack-safety-block-private-key'), 'non-ask rules installed')
     assert.ok(step2Text.includes('Skipped interactive \\"ask\\" rule(s)'), 'operator-only ask rules skipped cleanly')
-    // Step 3 sees successful list result (not self-blocked even though BEGIN PRIVATE KEY is echoed!).
+    // Step 3 sees successful list result (not self-blocked even though PRIVATE KEY----- is echoed!).
     const step3Text = JSON.stringify(main3[2].messages.at(-1))
     assert.ok(step3Text.includes('list [session]: no change'), 'list succeeded without self-blocking')
     // Step 4 sees clean AUTOMATED_SETTINGS_READONLY guidance when profile write hits headless overlay.

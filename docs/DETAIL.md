@@ -296,8 +296,10 @@ stream is never delivered as a completed review.
 
 ### `detached`
 
-A fresh `llm.stream` with a single user message and the session's current model
-selection. Use it when the check needs no conversation context.
+A fresh review call with a single user message. On DSH 0.4+, uses the bound
+auxiliary-model slot (`@deepseek-ai/dsh-auxiliary-model`) when available;
+otherwise uses the session's current model selection via `llm.stream`. Use it
+when the check needs no conversation context.
 
 ### `pre-compaction`
 
@@ -343,11 +345,11 @@ prepare:
   timeoutMs: 120000
 ```
 
-Calls `subagents.startActivation` with `delivery: 'caller'` and an output schema
-`{ text: string }`. The reviewer takes one of DSH's active-subagent slots; when
-none is free it cannot start, and the rule fails open. A fork seeds from the source session; a
-spawn starts empty. The activation result is read as `structured.text`, falling
-back to the output blocks. Both `spawn` and `fork` also accept an optional
+Calls `subagents.startActivation` with `delivery: 'caller'`. The reviewer takes
+one of DSH's active-subagent slots; when none is free it cannot start, and the
+rule fails open. A fork seeds from the source session; a spawn starts empty.
+The activation result is read from the output blocks (or `structured.text` if
+present). Both `spawn` and `fork` also accept an optional
 `tools` policy (`'inherit' | 'none' | 'readonly' | { allow?, deny? }`), enforced
 via DSH's scoped `ctx.tools.restrict()` + monotonic `ctx.tools.guard()` on the
 child's scope (always permitting `structured_output`); DSH preserves baseline
@@ -364,7 +366,7 @@ Prefix KV Cache intact on forked children.
 
 Conflicting `no_action` + `intervene` calls, malformed JSON/schema, unexpected tool names, and non-`stop` incomplete finishes never deliver.
 
-`spawn` and `fork` subagents return structured `{ text }` (or text blocks) in one of two shapes:
+`spawn` and `fork` subagents return text blocks (or structured `{ text }` if present) in one of two shapes:
 
 ```text
 TEXT: <the text to deliver>
@@ -764,7 +766,7 @@ remain unrestricted, while the model-facing tool adds surgical in-flight
 mitigations so an agent cannot trip itself or disturb the operator:
 - `automated_settings` is exempt from `tool-pre` and `tool-post` interception
   (preventing self-lockout or self-blocking when echoing patterns such as
-  `BEGIN PRIVATE KEY`), and `tool-post` `block` never masks an upstream
+  `PRIVATE KEY-----`), and `tool-post` `block` never masks an upstream
   `tool-pre` denial.
 - **Operator non-disturbance (`AUTOMATED_SETTINGS_OPERATOR_ONLY`):** the model
   cannot create, enable, widen, or pack-install interactive `ask` rules (or allow
@@ -794,7 +796,7 @@ until `/automated reset`. A subagent cannot call `automated_settings`
 
 ### Hosts & compatibility
 
-The bundle targets `engines.dsh: "^0.3.0-rc.1"` (Node `>=20.3.0`) as one
+The bundle targets `engines.dsh: "^0.3.0-rc.1 || ^0.4.0-alpha.1"` (Node `>=20.3.0`) as one
 package with two compositions: `cordis.patch.yml` for the host and `dsh.client`
 for the browser client (`plugins.row.config` for Settings and
 `conversation.composer.dock` for the composer dock):

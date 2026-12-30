@@ -1,4 +1,4 @@
-# Automated instructions · 0.5.0
+# Automated instructions · 0.5.1
 
 Open **Plugins → Automated instructions**, then click **Automated instructions** under **Components**. Choose a pack, preview its instruction, then **Add to draft**. Scroll to **Default rules**, adjust the cadence if needed and **Save**. These are profile defaults. The composer dock and `/automated` commands affect just the open conversation. A session override wins until `/automated reset`.
 
@@ -25,7 +25,7 @@ Only the built-in compaction reminder starts enabled. It restores bounded user t
 | Post-Compaction Drift Check | Warm-cache pre-compaction prefix check 10 steps after compaction; costly |
 | Proactive Compaction | Detached check after a clean stop turn (≥60% threshold, ≥4 steps) triggering idle compaction; costly |
 | Explain Tool Steps | After 5 consecutive silent tool steps, remind the model to narrate progress alongside its next tool call |
-| Safety Guardrails | Denies `git push --force`, asks before `rm -rf`, `sudo ` and `git reset --hard`, and blocks private keys in tool output. Matches exactly these spellings, so it catches slips, not a determined agent; `rm -fr` passes. Use the DSH sandbox for protection |
+| Safety Guardrails | Asks before `rm -rf`, `sudo ` and `git reset --hard`, and blocks private keys in tool output. Matches exactly these spellings, so it catches slips, not a determined agent; `rm -fr` passes. Use the DSH sandbox for protection |
 | Verified Delivery Loop | 3 coordinated rules: a note when a call or command fails, batched edit verification, and a `turn-stopping` read-only `fork` verifier (`tools: readonly`) before closing multi-step turns; costly |
 | Long-Session Autopilot | 4 coordinated lifecycle rules: 85% `pre-compaction` prep, proactive idle `compact` at clean stops, warm-cache `post-compaction` drift check, and `max-tokens` continuation; costly |
 | Silent Audit Trail | 3 `observe`-only rules logging tool errors, compaction fidelity, and pre-close turn compliance off-surface with zero context cost; costly |
