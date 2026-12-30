@@ -495,7 +495,7 @@ test('without the command channel the dock is not registered at all', async () =
   assert.equal(settings.registered.length, 1, 'the settings page does not need the channel')
 })
 
-test('dock injects remote:commands on DSH 0.4+ and falls back to remote.commands on DSH 0.3', () => {
+test('dock injects remote:commands on DSH 0.4+ and falls back to remote.commands on DSH 0.3 (even when mounted late)', () => {
   const s04 = settingsHarness()
   s04.reflect = { props: { 'remote:commands': true } }
   assert.ok(mount(commandRemote([]), s04), 'dock mounts on DSH 0.4+')
@@ -505,6 +505,14 @@ test('dock injects remote:commands on DSH 0.4+ and falls back to remote.commands
   s03.reflect = { props: { 'remote.commands': true } }
   assert.ok(mount(commandRemote([]), s03), 'dock mounts on DSH 0.3')
   assert.deepEqual(s03.injectedDeps, [['slots', 'remote', 'remote.commands']])
+
+  const s03Late = settingsHarness()
+  s03Late.reflect = { props: {} }
+  assert.ok(mount(commandRemote([]), s03Late), 'dock mounts once even if reflect.props has neither key yet')
+  assert.deepEqual(s03Late.injectedDeps, [
+    ['slots', 'remote', 'remote:commands'],
+    ['slots', 'remote', 'remote.commands'],
+  ])
 })
 test('adding a rule from the dock sends a finished rule, never typed JSON', async () => {
   states = []

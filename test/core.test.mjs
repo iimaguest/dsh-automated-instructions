@@ -882,10 +882,14 @@ test('prepare.tools normalizes toolsets for spawn/fork and resolves safe DSH res
   assert.throws(() => normalizePrepareTools('bogus'))
 
   assert.equal(isToolAllowed('none', 'read'), false)
+  assert.equal(isToolAllowed('none', 'run_code', { allowRunCode: true }), false, 'tools:none denies run_code even in PTC mode')
   assert.equal(isToolAllowed('readonly', 'read'), true)
   assert.equal(isToolAllowed('readonly', 'bash'), false)
+  assert.equal(isToolAllowed('readonly', 'run_code'), false)
+  assert.equal(isToolAllowed('readonly', 'run_code', { allowRunCode: true }), true, 'PTC transport run_code allowed for readonly')
   assert.equal(isToolAllowed({ allow: ['read', 'grep'], deny: ['grep'] }, 'read'), true)
   assert.equal(isToolAllowed({ allow: ['read', 'grep'], deny: ['grep'] }, 'grep'), false)
+  assert.equal(isToolAllowed({ allow: ['read'], deny: ['run_code'] }, 'run_code', { allowRunCode: true }), false)
 
   // resolveToolRestriction intersects allow with inherited tools and skips run_code.
   assert.deepEqual(
@@ -895,6 +899,14 @@ test('prepare.tools normalizes toolsets for spawn/fork and resolves safe DSH res
   assert.deepEqual(
     resolveToolRestriction('none', ['read', 'bash', 'run_code']),
     { deny: ['read', 'bash'] },
+  )
+  assert.deepEqual(
+    resolveToolRestriction('none', ['run_code'], { ptc: true }),
+    { allow: [] },
+  )
+  assert.deepEqual(
+    resolveToolRestriction('readonly', ['read', 'grep'], { ptc: true }),
+    { allow: ['read', 'grep'] },
   )
   assert.deepEqual(
     resolveToolRestriction({ allow: ['missing_tool'] }, ['read', 'bash']),
@@ -1063,4 +1075,45 @@ test('normalizeRule rejects unknown fields and typos instead of silently widenin
   assert.throws(() => normalizeRule({ id: 'r', trigger: { kind: 'steps' }, prepare: tmpl, coalesce: { everyStep: 2 } }), /coalesce\.everyStep: unknown field/)
   assert.throws(() => normalizeRule({ id: 'r', trigger: { kind: 'steps' }, prepare: tmpl, typo: true }), /rules\[0\]\.typo: unknown field/)
   assert.throws(() => normalizeRule({ id: 'r', trigger: { kind: 'spill' }, prepare: tmpl }), /'spill' was removed.*tool-result.*partial/)
+})
+
+test('tool trigger and conversation views handle PTC nested tool dispatches (DSH 0.4.1 Agent Mode)', async () => {
+  const { conversation } = await import('../lib/conversation.js')
+  const writeRule = normalizeRule({ id: 'on-write', trigger: { kind: 'tool', name: 'write' }, prepare: { kind: 'template', template: 'wrote' } })
+  const state = createState()
+  const events = [
+    at(1, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'edit app.js' }] }),
+    at(2, 'tool/call', { callId: 'rc-1', name: 'run_code', arguments: '{"code":"await tools.write(...)"}' }),
+    at(3, 'tool/ptc-dispatch-start', { rootCallId: 'rc-1', parentCallId: 'rc-1', subCallId: 'rc-1:ptc:1', name: 'write', arguments: { file_path: 'app.js', content: 'x' } }),
+    at(4, 'tool/ptc-dispatch', { rootCallId: 'rc-1', parentCallId: 'rc-1', subCallId: 'rc-1:ptc:1', name: 'write', arguments: { file_path: 'app.js', content: 'x' }, isError: false, content: [], meta: { path: 'app.js' } }),
+    at(5, 'tool/ptc-dispatch', { rootCallId: 'rc-1', parentCallId: 'rc-1', subCallId: 'rc-1:ptc:2', name: 'bash', arguments: { command: 'npm test', description: 'run unit tests' }, isError: false, content: [] }),
+    at(6, 'assistant/message', { message: { content: [{ type: 'text', text: 'done' }] }, finishReason: { kind: 'stop' } }),
+  ]
+  const fired = []
+  for (const ev of events) {
+    applyEvent(state, ev)
+    const occ = dueOccurrence(state, writeRule, ev)
+    if (occ) fired.push(occ)
+  }
+  assert.deepEqual(fired, ['tool:write:rc-1:ptc:1'], 'tool trigger matches inner PTC dispatch once without double-firing on run_code')
+  const full = conversation(events, 'conversationWithTools')
+  assert.match(full, /Tool: "run_code"\nTool: "write"\nTool: "bash — run unit tests"/)
+  // Active surface retains PTC dispatches whose parent run_code is on surface (and deduplicates subCallId).
+  const activeWithParent = conversation([
+    at(1, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'edit app.js' }] }),
+    at(2, 'assistant/message', { message: { content: [{ type: 'tool-call', id: 'rc-1', name: 'run_code' }] }, finishReason: { kind: 'tool-calls' } }),
+    at(3, 'tool/ptc-dispatch', { rootCallId: 'rc-1', parentCallId: 'rc-1', subCallId: 'rc-1:ptc:1', name: 'write', arguments: { file_path: 'app.js' }, isError: false, content: [] }),
+    at(4, 'tool/ptc-dispatch', { rootCallId: 'rc-1', parentCallId: 'rc-1', subCallId: 'rc-1:ptc:1', name: 'write', arguments: { file_path: 'app.js' }, isError: false, content: [] }),
+  ], 'activeConversationWithTools', new Set([1, 2]))
+  assert.equal((activeWithParent.match(/Tool: "write"/g) ?? []).length, 1, 'active PTC dispatch retained and deduplicated')
+  // Active surface excludes compacted-away PTC dispatches.
+  const active = conversation([
+    ...events,
+    at(7, 'compaction/start', { compactionId: 'c1' }),
+    at(8, 'compaction/summary', { compactionId: 'c1', summary: [{ type: 'text', text: 's' }] }),
+    at(9, 'compaction/end', { compactionId: 'c1' }),
+    at(10, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] }),
+  ], 'activeConversationWithTools', new Set([10]))
+  assert.doesNotMatch(active, /Tool: "write"/)
+  assert.match(active, /User: "next"/)
 })

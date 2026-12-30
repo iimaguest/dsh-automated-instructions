@@ -2265,12 +2265,13 @@ window.__ModuleLoader__.load({
 
         // The dock's reads arrive with the slot (the session's useProjection
         // hook); its writes need the command channel. Cordis 0.4+ uses `:` for
-        // associated service keys (`remote:commands`), while 0.3 used `.`.
-        const reflectProps = ctx.reflect?.props
-        const commandsKey = reflectProps && 'remote.commands' in reflectProps && !('remote:commands' in reflectProps)
-          ? 'remote.commands'
-          : 'remote:commands'
-        ctx.inject(['slots', 'remote', commandsKey], (scope) => {
+        // associated service keys (`remote:commands`), while 0.3 used `.` and
+        // may mount namespaces asynchronously after apply().
+        let dockMounted = false
+        const mountDock = (scope) => {
+          if (dockMounted) return
+          dockMounted = true
+          if (typeof scope.effect === 'function') scope.effect(() => () => { dockMounted = false })
           const client = makeClient(scope)
           const defaults = configForms && typeof configForms.get === 'function'
             ? configForms.get(SETTINGS_NAMESPACE)
@@ -2283,7 +2284,20 @@ window.__ModuleLoader__.load({
             order: 6,
             inject: () => (defaults ? { hooks: { profileDefaults: defaults } } : {}),
           }, DockWithClient))
-        })
+        }
+        const reflectProps = ctx.reflect?.props
+        const hasColon = Boolean(reflectProps && 'remote:commands' in reflectProps)
+        const hasLegacyOnly = Boolean(reflectProps && 'remote.commands' in reflectProps && !hasColon)
+        if (hasLegacyOnly) {
+          ctx.inject(['slots', 'remote', 'remote.commands'], mountDock)
+        } else {
+          ctx.inject(['slots', 'remote', 'remote:commands'], mountDock)
+          // If neither key is in reflect.props yet (e.g. DSH 0.3 async remote
+          // mount), listen for the legacy key too; dockMounted prevents double mount.
+          if (reflectProps && !hasColon) {
+            ctx.inject(['slots', 'remote', 'remote.commands'], mountDock)
+          }
+        }
       },
     }
   },

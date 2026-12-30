@@ -1,4 +1,4 @@
-# Automated instructions · 0.6.1
+# Automated instructions · 0.6.2
 
 Open **Plugins → Automated instructions**, then click **Automated instructions** under **Components**. Choose a pack, preview its instruction, then **Add to draft**. Scroll to **Default rules**, adjust the cadence if needed and **Save**. These are profile defaults. The composer dock and `/automated` commands affect just the open conversation. A session override wins until `/automated reset`.
 

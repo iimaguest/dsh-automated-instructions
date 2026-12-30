@@ -99,7 +99,7 @@ occurrence fires once per session.
 | `tokens` | `field`, `every` | cumulative usage crosses a multiple | `tokens:<field>:<n>` |
 | `prompt` | `over` | the prompt size rises past `over` (rising edge) | `prompt:<over>:<n>` |
 | `tools` | `every` | the tool-call count crosses a multiple | `tool:<n>` |
-| `tool` | `name` | that tool is called | `tool:<name>:<callId>` |
+| `tool` | `name` | that tool is called (directly or inside `run_code` via `tool/ptc-dispatch-start`) | `tool:<name>:<callId>` |
 | `tool-pre` | `name?`, `match?` | synchronous `tools/pre-execute` waterfall before tool dispatch (supports `deny`, `ask`, `observe`, or notes; fail-open) | `tool-pre:<name>:<callId>` |
 | `tool-post` | `name?`, `match?`, `onlyErrors?` | synchronous `tools/post-execute` waterfall after tool dispatch (`guide` attaches `additionalContexts`, `block` turns result into error feedback; fail-open) | `tool-post:<name>:<callId>` |
 | `tool-result` | `outcome` (default `failed`), `name?` | a finished call had that outcome, read on DSH's observe-only `tools/result` event | `tool-result:<outcome>:<callId>` |

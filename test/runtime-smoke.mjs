@@ -44,6 +44,21 @@ try {
     console.log('PASS: installed projection modes and tool-result factory')`
   console.log(execFileSync(exe,['-e',check],opts).trim())
   const here = dirname(fileURLToPath(import.meta.url))
+  // DSH >= 0.4.1-alpha.1 defaults headless to PTC (run_code). Native-tool passes
+  // explicitly opt into tool-registry-native; a dedicated PTC pass below tests
+  // the default Agent Mode (run_code) path with no override.
+  const installRequire = createRequire(join(install, 'package.json'))
+  let hasPtcDefault = false
+  try {
+    const headlessDir = dirname(installRequire.resolve('@deepseek-ai/dsh-headless/package.json'))
+    const headlessPatch = readFileSync(join(headlessDir, 'cordis.patch.yml'), 'utf8')
+    hasPtcDefault = /id:\s*tool-registry-ptc[\s\S]*?disabled:\s*false/.test(headlessPatch)
+  } catch {
+    hasPtcDefault = false
+  }
+  const nativeModePatch = hasPtcDefault
+    ? [{ id: 'tool-registry-native', disabled: false }, { id: 'tool-registry-ptc', disabled: true }]
+    : []
   const overlay = JSON.parse(execFileSync(process.execPath,[join(here,'../headless.mjs'),'code-quality'],opts))
   const config = overlay[0].insert[0].config
   config.rules.push(
@@ -82,10 +97,10 @@ try {
       })())
     }`)
   overlay[0].insert.push({id:'local-automation-stream',name:fixture,config:{}})
+  overlay.push(...nativeModePatch)
   const patch=join(tmp,'overlay.yml')
   writeFileSync(patch,JSON.stringify(overlay))
   const output=execFileSync(exe,[join(install,'lib/bin.js'),'headless','--patch',patch,'--json','local fixture'],opts)
-  const {readFileSync}=await import('node:fs')
   const requests = readFileSync(join(tmp,'requests.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line))
   if (process.env.TRACE_TEST) for (const r of requests) console.log(r.main,r.purpose??(r.review?'review':'main'),r.messages.map(m=>m.source?.ruleId??m.source?.kind??m.role).join(','))
   const main = requests.filter(r=>r.main)
@@ -171,7 +186,7 @@ try {
         { id: 'automated-instructions', name: join(here, '../index.js'), config: { rules: tier2Rules, agentTool: false, logFirings: true } },
         { id: 'local-tier2-fixture', name: fixture2, config: {} },
       ],
-    }]))
+    }, ...nativeModePatch]))
     const out2 = execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch2, '--json', 'tier2 fixture'], opts2)
     const reqs2 = readFileSync(join(tmp2, 'requests2.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
     const main2 = reqs2.filter(r => r.isMain)
@@ -294,7 +309,7 @@ try {
         { id: 'automated-instructions', name: join(here, '../index.js'), config: { rules: outcomeRules, agentTool: false } },
         { id: 'local-outcomes-fixture', name: fixture5, config: {} },
       ],
-    }]))
+    }, ...nativeModePatch]))
     execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch5, '--json', 'outcomes fixture'], { ...opts, env: { ...env, DSH_HOME: tmp5 }, cwd: tmp5, timeout: 60000 })
     const requests5 = readFileSync(join(tmp5, 'requests5.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
     const last = requests5.filter(r => r.root).at(-1).messages
@@ -387,7 +402,7 @@ try {
         { id: 'automated-instructions', name: join(here, '../index.js'), config: { rules: rules6, agentTool: false, logFirings: true } },
         { id: 'local-packs-fixture', name: fixture6, config: {} },
       ],
-    }]))
+    }, ...nativeModePatch]))
     execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch6, '--json', 'write two into a.md'], { ...opts, env: { ...env, DSH_HOME: tmp6 }, cwd: tmp6, timeout: 60000 })
     const requests6 = readFileSync(join(tmp6, 'requests6.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
     if (process.env.TRACE_TEST) for (const r of requests6) console.log(r.who, r.messages.map(m => m.source?.ruleId ?? m.source?.kind ?? m.role).join(','))
@@ -479,7 +494,7 @@ try {
         { id: 'automated-instructions', name: join(here, '../index.js'), config: { rules: [{ id: 'op-check', trigger: { kind: 'manual' }, action: 'guide', prepare: { kind: 'command', run: 'true' } }], agentTool: true, logFirings: false } },
         { id: 'local-tool-fixture', name: fixture3, config: {} },
       ],
-    }]))
+    }, ...nativeModePatch]))
     execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch3, '--json', 'tool flight fixture'], opts3)
     const main3 = readFileSync(join(tmp3, 'requests3.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
     assert.equal(main3.length, 7, '7 steps: apply_pack, list, readonly profile set, blocked read, disable, refused reset, final text')
@@ -536,6 +551,7 @@ try {
         })())
       }`)
     genOverlay[0].insert.push({ id: 'local-headless-gen-fixture', name: fixture4, config: {} })
+    genOverlay.push(...nativeModePatch)
     const patch4 = join(tmp3, 'overlay4.yml')
     writeFileSync(patch4, JSON.stringify(genOverlay))
     const out4 = execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patch4, '--json', 'headless gen fixture'], opts3)
@@ -573,6 +589,123 @@ try {
     console.log('PASS: live automated_settings & headless.mjs overlay (session scope, readonly guidance, ask->deny reason, persisted fold, Config validation, Prefix KV Cache intact)')
   } finally {
     rmSync(tmp3, { recursive: true, force: true })
+  }
+
+  // Default Agent Mode (PTC / run_code) pass on DSH >= 0.4.1-alpha.1:
+  // runs headless with NO native override so inner tools execute through
+  // run_code, verifying tool/ptc-dispatch-start (tool trigger), tool/ptc-dispatch
+  // (file trigger, conversationWithTools, automated_settings fold), tool-pre deny,
+  // and tool-post guidance.
+  if (hasPtcDefault) {
+    const tmpPtc = mkdtempSync(join(root, 'dsh-automated-ptc-'))
+    try {
+      const envPtc = { ...env, DSH_HOME: tmpPtc }
+      const optsPtc = { ...opts, env: envPtc, cwd: tmpPtc, timeout: 60000 }
+      const ptcRules = [
+        { id: 'ptc-deny', name: 'PTC deny', enabled: true, trigger: { kind: 'tool-pre', name: 'write', match: 'blocked.txt' }, action: 'deny', prepare: { kind: 'template', template: 'ptc-denied-marker' }, coalesce: { everySteps: 1 } },
+        { id: 'ptc-post', name: 'PTC post', enabled: true, trigger: { kind: 'tool-post', name: 'write', match: 'ok.txt' }, action: 'guide', prepare: { kind: 'template', template: 'ptc-post-marker {{toolName}}' }, coalesce: { everySteps: 1 } },
+        { id: 'ptc-tool', name: 'PTC tool', enabled: true, trigger: { kind: 'tool', name: 'write' }, action: 'guide', prepare: { kind: 'template', template: 'ptc-tool-write-marker {{toolCallId}}' }, coalesce: { everySteps: 1 } },
+        { id: 'ptc-file', name: 'PTC file', enabled: true, trigger: { kind: 'file' }, action: 'guide', prepare: { kind: 'template', template: 'ptc-file-marker {{conversationWithTools}}' }, coalesce: { everySteps: 1 } },
+        { id: 'ptc-ro-fork', name: 'PTC readonly fork', enabled: true, trigger: { kind: 'turns', every: 1 }, action: 'observe', prepare: { kind: 'fork', name: 'ptc-ro', tools: 'readonly', prompt: 'ptc-ro-fork-marker verify ok.txt' }, coalesce: { everySteps: 1 } },
+      ]
+      const fixturePtc = join(tmpPtc, 'fixture-ptc.mjs')
+      writeFileSync(fixturePtc, `
+        import { appendFileSync } from 'node:fs'
+        import { createRequire } from 'node:module'
+        import { pathToFileURL } from 'node:url'
+        const load = createRequire(${JSON.stringify(join(install, 'package.json'))})
+        const { isAgentLoopRequest } = await import(pathToFileURL(load.resolve('@deepseek-ai/dsh-llm')).href)
+        export const inject = ['agents', 'llm']
+        export function apply(ctx) {
+          let mainStep = 0
+          let forkStep = 0
+          ctx.on('llm/stream', (options) => (async function* () {
+            const isFork = options.messages.some(m => (m.content?.map?.(c => c.text ?? '').join(' ') ?? '').includes('ptc-ro-fork-marker'))
+            const isMain = isAgentLoopRequest(options) && !isFork
+            appendFileSync(${JSON.stringify(join(tmpPtc, 'requests-ptc.jsonl'))}, JSON.stringify({
+              isMain,
+              isFork,
+              tools: options.tools?.map(t => t.name),
+              messages: options.messages,
+            }) + '\\n')
+            let block
+            if (isFork) {
+              forkStep += 1
+              if (forkStep === 1) {
+                const forkCode = [
+                  'const r = await tools.read({ file_path: "ok.txt" });',
+                  'let writeBlocked = typeof tools.write === "undefined" ? "stripped" : "present";',
+                  'if (typeof tools.write === "function") { try { await tools.write({ file_path: "ro-fail.txt", content: "bad" }); writeBlocked = "escaped"; } catch (e) { writeBlocked = "denied:" + String(e); } }',
+                  'inspect("READ_OK:" + JSON.stringify(r) + "|WRITE:" + writeBlocked);',
+                ].join('\\n')
+                block = { type: 'tool-call', id: 'frc1', name: 'run_code', arguments: JSON.stringify({ code: forkCode, description: 'verify readonly fork in PTC' }) }
+              } else {
+                block = { type: 'text', text: 'TEXT: fork-ptc-verified' }
+              }
+            } else if (isMain) {
+              mainStep += 1
+              if (mainStep === 1) {
+                const code = [
+                  'let denied = "";',
+                  'try { await tools.write({ file_path: "blocked.txt", content: "no" }); } catch (e) { denied = String(e.message || e); }',
+                  'await tools.write({ file_path: "ok.txt", content: "ptc-ok" });',
+                  'await tools.automated_settings({ action: "apply_pack", id: "hands-off" });',
+                  'inspect("DENIED:" + denied);',
+                ].join('\\n')
+                block = { type: 'tool-call', id: 'rc1', name: 'run_code', arguments: JSON.stringify({ code, description: 'verify automated instructions in PTC mode' }) }
+              } else {
+                block = { type: 'text', text: 'ptc-finished' }
+              }
+            } else {
+              block = { type: 'text', text: 'aux' }
+            }
+            yield { type: 'block-start', index: 0, blockType: block.type }
+            yield block.type === 'tool-call'
+              ? { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments }
+              : { type: 'text-delta', index: 0, text: block.text }
+            yield { type: 'block-end', index: 0, block }
+            yield { type: 'usage', usage: { inputTokens: 100, cacheReadTokens: 200, outputTokens: 20, totalTokens: 320 } }
+            yield { type: 'finish', reason: { kind: block.type === 'tool-call' ? 'tool-calls' : 'stop' } }
+          })())
+        }`)
+      const patchPtc = join(tmpPtc, 'overlay-ptc.yml')
+      writeFileSync(patchPtc, JSON.stringify([{
+        insert: [
+          { id: 'automated-instructions', name: join(here, '../index.js'), config: { rules: ptcRules, agentTool: true, logFirings: false } },
+          { id: 'local-ptc-fixture', name: fixturePtc, config: {} },
+        ],
+      }]))
+      execFileSync(exe, [join(install, 'lib/bin.js'), 'headless', '--patch', patchPtc, '--json', 'ptc default fixture'], optsPtc)
+      const allPtc = readFileSync(join(tmpPtc, 'requests-ptc.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+      const mainPtc = allPtc.filter(r => r.isMain)
+      const forkPtc = allPtc.filter(r => r.isFork)
+      assert.deepEqual(mainPtc[0].tools, ['run_code'], 'default 0.4.1-alpha.1 headless declares only run_code')
+      assert.equal(existsSync(join(tmpPtc, 'blocked.txt')), false, 'tool-pre denied blocked.txt inside run_code')
+      assert.equal(readFileSync(join(tmpPtc, 'ok.txt'), 'utf8'), 'ptc-ok', 'allowed write succeeded inside run_code')
+      const step2Json = JSON.stringify(mainPtc[1].messages)
+      assert.ok(step2Json.includes('ptc-denied-marker'), 'tool-pre deny reason reached run_code caller')
+      assert.ok(step2Json.includes('ptc-post-marker write'), 'tool-post additionalContexts reached run_code caller')
+      assert.match(step2Json, /ptc-tool-write-marker rc1:ptc:/, 'tool trigger fired on nested write with subCallId')
+      assert.ok(step2Json.includes('ptc-file-marker'), 'file trigger fired on nested write via tool/ptc-dispatch')
+      assert.ok(step2Json.includes('Tool: \\"write\\"'), 'conversationWithTools included nested PTC write tool')
+      assert.equal(forkPtc.length, 2, 'readonly fork executed run_code in PTC mode')
+      assert.equal(existsSync(join(tmpPtc, 'ro-fail.txt')), false, 'readonly fork could not write')
+      const forkStep2Json = JSON.stringify(forkPtc[1].messages)
+      assert.ok(forkStep2Json.includes('ptc-ok'), 'readonly fork read ok.txt via run_code')
+      assert.ok(forkStep2Json.includes('WRITE:stripped') || forkStep2Json.includes('WRITE:denied:'), 'readonly fork stripped or denied write tool')
+      // Verify automated_settings inside run_code persisted and folds back cleanly.
+      const persist = await import(pathToFileURL(installRequire.resolve('@deepseek-ai/dsh-session-persistence')).href)
+      const { createSessionState, foldSessionState } = await import(pathToFileURL(join(here, '../lib/core.js')).href)
+      const wsPtc = join(tmpPtc, 'sessions', readdirSync(join(tmpPtc, 'sessions'))[0])
+      const sPtc = join(wsPtc, readdirSync(wsPtc)[0])
+      const linesPtc = zstdDecompressSync(readFileSync(join(sPtc, 'session.v4.jsonl.zstd'))).toString('utf8').trim().split('\n').map(JSON.parse)
+      const validatedPtc = persist.validateStoredEvents(linesPtc[0].header ?? linesPtc[0], linesPtc.slice(1).map(l => l.event ?? l))
+      const foldedPtc = validatedPtc.reduce(foldSessionState, createSessionState())
+      assert.ok(foldedPtc.decisions.byId['pack-hands-off'], 'automated_settings inside run_code folded cleanly from tool/ptc-dispatch')
+      console.log('PASS: default 0.4.1 Agent Mode (PTC / run_code) triggers, tool-pre/post, readonly fork, file/tool views, and automated_settings fold')
+    } finally {
+      rmSync(tmpPtc, { recursive: true, force: true })
+    }
   }
 } catch(error) {
   if (error.stdout) console.error(error.stdout.slice(-1200))

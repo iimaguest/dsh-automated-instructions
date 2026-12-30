@@ -422,7 +422,7 @@ export async function apply(ctx, rawConfig) {
     // Control-plane immunity: never let tool-pre rules or child policies block automated_settings itself.
     if (toolName === TOOL_NAME) return next()
     const childPolicy = host.childToolPolicyForAgent?.(agent)
-    if (childPolicy && !isToolAllowed(childPolicy.policy, toolName)) {
+    if (childPolicy && !isToolAllowed(childPolicy.policy, toolName, { allowRunCode: childPolicy.ptc === true })) {
       return {
         kind: 'deny',
         reason: `Tool "${toolName}" is not permitted by this automated rule's toolset policy.`,
