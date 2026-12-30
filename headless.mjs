@@ -1,7 +1,7 @@
 // Generate a one-run overlay. No profile edits or additional dependencies.
 import { fileURLToPath } from 'node:url'
 import { defaultRules, denyInsteadOfAsk, normalizeConfig } from './lib/core.js'
-import { PACKS } from './lib/packs.js'
+import { PACKS, packOverlapWarnings } from './lib/packs.js'
 
 const args = new Set(process.argv.slice(2))
 if (!args.size || args.has('--list')) {
@@ -18,15 +18,21 @@ if (!args.size || args.has('--list')) {
   const allowTool = args.delete('--allow-tool')
   let logFirings = args.delete('--log')
   const rules = defaultRules()
+  const seen = new Set(rules.map(r => r.id))
   for (const id of args) {
     const pack = PACKS.find(p => p.id === id)
     if (!pack) throw Error(`Unknown pack ${id}; use --list`)
     if (pack.rules.some(r => r.prepare.kind !== 'template') && !allowModel) throw Error('Extra model requests require --allow-model')
     if (pack.rules.every(r => r.trigger.kind === 'manual')) throw Error(`${id} requires an interactive /automated run command`)
     if (pack.rules.some(r => r.action === 'observe')) logFirings = true
+    for (const warning of packOverlapWarnings(pack, rules)) console.error(`Warning (${id}): ${warning}`)
     // Headless has no interactive approval channel: `ask` would degrade to a generic
     // APPROVAL_UNAVAILABLE and discard the rule's message, so it denies with it.
-    rules.push(...pack.rules.map(rule => denyInsteadOfAsk(rule, 'in headless mode')))
+    for (const rule of pack.rules) {
+      if (seen.has(rule.id)) continue
+      seen.add(rule.id)
+      rules.push(denyInsteadOfAsk(rule, 'in headless mode'))
+    }
   }
   const config = { rules, agentTool: allowTool, logFirings }
   normalizeConfig(config)

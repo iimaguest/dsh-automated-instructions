@@ -891,6 +891,18 @@ test('a customized pack is neither overwritten nor silently removed', async () =
   }
 })
 
+test('pack preview warns when an overlapping pack is already active in the draft', async () => {
+  states = []; refs = []; effects = []
+  const settings = settingsHarness({ view: { value: { rules: [{ ...RULE_A, id: 'pack-code-quality' }] } } })
+  mount(undefined, settings)
+  const Card = settings.registered[0].value
+  const props = { view: 'page', useFormMirror: () => settings.configForms.describe().getSnapshot() }
+  let tree = await renderLoop(Card, props)
+  find(tree, node => node.props?.['data-pack'] === 'verified-delivery').props.onClick()
+  tree = await renderLoop(Card, props)
+  assert.match(textOf(tree), /Overlaps with Code Quality/)
+})
+
 test('the session panel explains cache, model and wake costs, and honors reduced motion', async () => {
   states = []; refs = []; effects = []
   const rules = ['prefix', 'detached', 'spawn', 'fork'].map((kind, index) => ({

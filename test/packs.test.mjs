@@ -1,14 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { PACKS } from '../lib/packs.js'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { PACKS, PACK_OVERLAPS, packOverlapWarnings } from '../lib/packs.js'
 import { normalizeConfig, defaultRules } from '../lib/core.js'
-import { planSettingsAction, createAutomatedSettingsTool } from '../lib/tool.js'
+import { planSettingsAction, planSessionAction, createAutomatedSettingsTool } from '../lib/tool.js'
 
 test('all packs compose, reapplying preserves edits, removing protects edits', () => {
-  // GUI / profile normalizer accepts every rule in every pack (including operator-only `ask` rules).
-  const allPackRules = PACKS.flatMap(p => p.rules)
-  assert.equal(normalizeConfig({ rules: defaultRules().concat(allPackRules) }).rules.length, defaultRules().length + allPackRules.length)
+  // GUI / profile normalizer accepts every unique rule across all packs (including operator-only `ask` rules).
+  const uniquePackRules = [...new Map(PACKS.flatMap(p => p.rules).map(r => [r.id, r])).values()]
+  assert.equal(normalizeConfig({ rules: defaultRules().concat(uniquePackRules) }).rules.length, defaultRules().length + uniquePackRules.length)
 
   // Model tool `apply_pack` installs all non-interactive pack rules and skips operator-only `ask` rules.
   let state = { rules: defaultRules() }
@@ -16,7 +16,7 @@ test('all packs compose, reapplying preserves edits, removing protects edits', (
     state = planSettingsAction({action:'apply_pack',id},state).values
     assert.equal(planSettingsAction({action:'apply_pack',id},state).ops.length,0)
   }
-  const nonAskPackRules = allPackRules.filter(r => r.action !== 'ask').length
+  const nonAskPackRules = uniquePackRules.filter(r => r.action !== 'ask').length
   assert.equal(normalizeConfig(state).rules.length, defaultRules().length + nonAskPackRules)
   state.rules[2].name = 'my edit'
   for (const {id} of PACKS) state = planSettingsAction({action:'remove_pack',id},state).values
@@ -87,4 +87,37 @@ test('a pack added on trial is removed like an unedited one', () => {
   assert.deepEqual(rules.map(rule => rule.trial), [true, true])
   rules[1].name = 'mine'
   assert.deepEqual(planSettingsAction({ action: 'remove_pack', id: 'partial-view' }, { rules }).values.rules.map(rule => rule.name), ['mine'])
+})
+
+test('long-session-autopilot shares standalone compaction rules and warns on overlapping packs', () => {
+  // Applying standalone paid compaction packs + long-session-autopilot in either order never duplicates rules.
+  let a = planSettingsAction({ action: 'apply_pack', id: 'post-compaction-drift' }, { rules: [] }).values
+  a = planSettingsAction({ action: 'apply_pack', id: 'proactive-compaction' }, a).values
+  const plusAuto = planSettingsAction({ action: 'apply_pack', id: 'long-session-autopilot' }, a)
+  assert.equal(plusAuto.values.rules.length, 4, 'only the 2 missing autopilot rules are added')
+
+  const autoFirst = planSettingsAction({ action: 'apply_pack', id: 'long-session-autopilot' }, { rules: [] }).values
+  assert.equal(planSettingsAction({ action: 'apply_pack', id: 'post-compaction-drift' }, autoFirst).ops.length, 0)
+  assert.equal(planSettingsAction({ action: 'apply_pack', id: 'proactive-compaction' }, autoFirst).ops.length, 0)
+
+  // Near-duplicate pairs warn symmetrically in profile, session, and headless overlay generation.
+  assert.equal(PACK_OVERLAPS.length, 2)
+  const withPre = planSettingsAction({ action: 'apply_pack', id: 'pre-compaction-prep' }, { rules: [] }).values
+  const autoWarn = planSettingsAction({ action: 'apply_pack', id: 'long-session-autopilot' }, withPre)
+  assert.match(autoWarn.notes.join(' '), /Overlaps with "Pre-Compaction Prep"/)
+
+  const withCodeQ = planSessionAction({ action: 'apply_pack', id: 'code-quality' }, { rules: [] }).values
+  const vdWarn = planSessionAction({ action: 'apply_pack', id: 'verified-delivery' }, withCodeQ)
+  assert.match(vdWarn.notes.join(' '), /Overlaps with "Code Quality"/)
+
+  // Disabled overlapping rules do not trigger a false warning.
+  const disabledCodeQ = { rules: withCodeQ.rules.map(r => ({ ...r, enabled: false })) }
+  assert.deepEqual(packOverlapWarnings(PACKS.find(p => p.id === 'verified-delivery'), disabledCodeQ.rules), [])
+
+  // Headless warns on stderr while still emitting clean deduplicated JSON on stdout.
+  const res = spawnSync(process.execPath, ['headless.mjs', '--allow-model', 'code-quality', 'verified-delivery', 'proactive-compaction', 'long-session-autopilot'], { encoding: 'utf8' })
+  assert.equal(res.status, 0)
+  assert.match(res.stderr, /Overlaps with "Code Quality"/)
+  const parsed = JSON.parse(res.stdout)[0].insert[0].config
+  assert.equal(new Set(parsed.rules.map(r => r.id)).size, parsed.rules.length, 'headless deduplicates shared rule ids')
 })

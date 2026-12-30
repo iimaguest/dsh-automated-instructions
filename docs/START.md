@@ -6,38 +6,68 @@ Only the built-in compaction reminder starts enabled. It restores bounded user t
 
 ## Choose a small set
 
-| Pack | When it asks for attention |
-| --- | --- |
-| Memory Guardian | After summarization, check for lost decisions |
-| Stay on Track | Every 12 steps, restate the limits of the task |
-| Finish What You Started | Every 19 steps, check deliverables |
-| Code Quality | After file edits, at most every 10 steps: run what changed instead of re-reading it |
-| Independent Reviewer | Every 24 steps, send user and recent tool excerpts to a separate model request; costly |
-| Anti-Loop | Every 12 tool calls, check for repeated failures |
-| Token Saver | On crossing 64,000 reported prompt tokens |
-| Long-Running Research | Every 17 steps, check evidence |
-| Project Manager | Goal changes |
-| Autonomous Developer | Every 15 steps, verify an increment |
-| Strict Execution | Plan mode changes |
-| Final Auditor | Run manually from the dock before handoff |
-| Alignment Check | Manual verdict and one paragraph of guidance, checked against all of your own messages |
-| Pre-Compaction Prep | Rising-edge reminder at 90% of DSH’s compaction threshold |
-| Post-Compaction Drift Check | Warm-cache pre-compaction prefix check 10 steps after compaction; costly |
-| Proactive Compaction | Detached check after a clean stop turn (≥60% threshold, ≥4 steps) triggering idle compaction; costly |
-| Explain Tool Steps | After 5 consecutive silent tool steps, remind the model to narrate progress alongside its next tool call |
-| Safety Guardrails | Asks before `rm -rf`, `sudo ` and `git reset --hard`, and blocks private keys in tool output. Matches exactly these spellings, so it catches slips, not a determined agent; `rm -fr` passes. Use the DSH sandbox for protection |
-| Verified Delivery Loop | 3 coordinated rules: a note when a call or command fails, batched edit verification, and a `turn-stopping` read-only `fork` verifier (`tools: readonly`) before closing multi-step turns; costly |
-| Long-Session Autopilot | 4 coordinated lifecycle rules: 85% `pre-compaction` prep, proactive idle `compact` at clean stops, warm-cache `post-compaction` drift check, and `max-tokens` continuation; costly |
-| Silent Audit Trail | 3 `observe`-only rules logging tool errors, compaction fidelity, and pre-close turn compliance off-surface with zero context cost; costly |
-| Partial View | DSH reports that output was cut short, or a `grep`/`glob` matched nothing: neither proves something is absent |
-| First Bearings | The first file a turn saves: name the assumption behind the edit and how it will be checked |
-| Fresh Eyes | Before a turn that saved files closes, a new subagent runs the result without having seen the agent's reasoning; costly |
-| Keep Going | Before a turn closes, a small model call checks whether the agent stopped right after announcing an action; costly |
-| Honest Exit | Always in context: stopping at a real blocker is acceptable, and what the report must contain |
-| Hands Off | Always in context: no unrelated refactoring, files or dependencies |
-| Straight Report | Always in context: the final message opens with what failed or was not checked |
-| Leave the Rest Alone | The `write` tool replaced a whole existing file: confirm that only the requested parts changed |
-| Batch the Calls | Five steps in a row with one tool call each: send independent calls together |
+All 30 packs are grouped below by failure mode and cost (**Free** = template or standing rule with no extra model call; **Paid** = additional model call or subagent). Pick one per failure mode rather than stacking overlapping bundles and standalones.
+
+### Compaction & long sessions
+
+*`Long-Session Autopilot` shares the exact rules of `Proactive Compaction` and `Post-Compaction Drift Check` (so adding both never double-fires), and overlaps with `Pre-Compaction Prep` (85% vs 90%).*
+
+| Pack | Cost | When it asks for attention |
+| --- | --- | --- |
+| Memory Guardian | Free | After summarization, check for lost decisions |
+| Pre-Compaction Prep | Free | Rising-edge reminder at 90% of DSH’s compaction threshold |
+| Post-Compaction Drift Check | Paid | Warm-cache pre-compaction prefix check 10 steps after compaction (included in `Long-Session Autopilot`) |
+| Proactive Compaction | Paid | Detached check after a clean stop turn (≥60% threshold, ≥4 steps) triggering idle compaction (included in `Long-Session Autopilot`) |
+| Long-Session Autopilot | Paid | 4 coordinated lifecycle rules: 85% `pre-compaction` prep, `Proactive Compaction`, `Post-Compaction Drift Check`, and `max-tokens` continuation |
+| Token Saver | Free | On crossing 64,000 reported prompt tokens |
+
+### Verification & catching mistakes
+
+*Pick by budget and timing — `Verified Delivery Loop` overlaps with `Code Quality` on file-save reminders (every 8 vs 10 steps).*
+
+| Pack | Cost | When it asks for attention |
+| --- | --- | --- |
+| Code Quality | Free | After file edits, at most every 10 steps: run what changed instead of re-reading it |
+| First Bearings | Free | The first file a turn saves: name the assumption behind the edit and how it will be checked |
+| Partial View | Free | DSH reports that output was cut short, or a `grep`/`glob` matched nothing: neither proves something is absent |
+| Leave the Rest Alone | Free | The `write` tool replaced a whole existing file: confirm that only the requested parts changed |
+| Verified Delivery Loop | Paid | 3 coordinated rules: a note when a call or command fails, batched edit verification, and a `turn-stopping` read-only `fork` verifier (`tools: readonly`) before closing multi-step turns |
+| Fresh Eyes | Paid | Before a turn that saved files closes, a new subagent runs the result without having seen the agent's reasoning |
+| Independent Reviewer | Paid | Every 24 steps, send user and recent tool excerpts to a separate model request |
+| Final Auditor | Free (manual) | Run manually from the dock before handoff |
+
+### Scope, completion & reporting discipline
+
+*For scope boundaries, prefer `Hands Off` (always in context) over periodic `Stay on Track` unless you specifically want periodic reminders.*
+
+| Pack | Cost | When it asks for attention |
+| --- | --- | --- |
+| Hands Off | Free (standing) | Always in context: no unrelated refactoring, files or dependencies |
+| Stay on Track | Free | Every 12 steps, restate the limits of the task |
+| Strict Execution | Free | Plan mode changes: check explicit boundaries before acting |
+| Honest Exit | Free (standing) | Always in context: stopping at a real blocker is acceptable, and what the report must contain |
+| Straight Report | Free (standing) | Always in context: the final message opens with what failed or was not checked, then unrequested choices |
+| Finish What You Started | Free | Every 19 steps, check deliverables |
+| Keep Going | Paid | Before a turn closes, a small model call checks whether the agent stopped right after announcing an action |
+| Alignment Check | Free (manual) | Manual verdict and one paragraph of guidance, checked against all of your own messages |
+
+### Execution flow, progress & specialized workflows
+
+| Pack | Cost | When it asks for attention |
+| --- | --- | --- |
+| Anti-Loop | Free | Every 12 tool calls, check for repeated failures |
+| Explain Tool Steps | Free | After 5 consecutive silent tool steps, remind the model to narrate progress alongside its next tool call |
+| Batch the Calls | Free | Five steps in a row with one tool call each: send independent calls together |
+| Autonomous Developer | Free | Every 15 steps, verify an increment |
+| Project Manager | Free | Goal changes: reconcile remaining milestones |
+| Long-Running Research | Free | Every 17 steps, check sources and counterevidence |
+
+### Guardrails & off-surface telemetry
+
+| Pack | Cost | When it asks for attention |
+| --- | --- | --- |
+| Safety Guardrails | Free (hard gates) | Asks before `rm -rf`, `sudo ` and `git reset --hard`, and blocks private keys in tool output. Matches exactly these spellings, so it catches slips, not a determined agent; `rm -fr` passes. Use the DSH sandbox for protection |
+| Silent Audit Trail | Paid (`observe`) | 3 `observe`-only rules logging tool errors, compaction fidelity, and pre-close turn compliance off-surface with zero context cost |
 
 Each pack installs one or more editable rules. Applying twice does not overwrite your edits. Removing a pack keeps modified rules; remove those individually. Prompt-based packs are advisory, while `tool-pre` (`deny`/`ask`) and `tool-post` (`block`) packs act as synchronous fail-open gates in DSH's tool waterfalls. Usage triggers need provider reporting.
 
