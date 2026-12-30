@@ -7,8 +7,8 @@ may call a model; the rule's action delivers the text.** A trigger never calls a
 model, and no model decides whether a trigger fired.
 
 ```text
-trigger (log event, live loop seam, or clock)
-  → prepare text (template, command, prefix, detached, pre-compaction, spawn/fork + optional toolset)
+trigger (log event, live loop seam, clock, or idle)
+  → prepare text (template, command, prefix, detached, pre-compaction, warmup, spawn/fork + optional toolset)
   → action (guide, steer, stand, compact, observe, or in-seam deny / ask / block)
 ```
 
@@ -23,7 +23,7 @@ own log. Switching a rule off from the dock records one readable line
 else; that line is what the rule list is rebuilt from after a restart or a
 fork.
 
-**0.6.3 · DSH ^0.3.0-rc.1 || ^0.4.0-alpha.1** — [Pack catalog, costs and quick start](docs/START.md).
+**0.6.4 · DSH ^0.3.0-rc.1 || ^0.4.0-alpha.1** — [Pack catalog, costs and quick start](docs/START.md).
 Open Plugins → Automated instructions, then click its entry under Components. Choose a pack,
 Add to draft, review Default rules, then Save. Ask the agent to list the packs
 or call `automated_settings` with `packs`, `apply_pack` or `remove_pack`.

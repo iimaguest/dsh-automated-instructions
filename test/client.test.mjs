@@ -514,6 +514,32 @@ test('dock injects remote:commands on DSH 0.4+ and falls back to remote.commands
     ['slots', 'remote', 'remote.commands'],
   ])
 })
+
+test('dock shows a visible Warm-up on badge and notice when Cache Keep-Warm is enabled', async () => {
+  states = []
+  refs = []
+  effects = []
+  const Dock = mount(commandRemote([]))
+  const warmRule = {
+    id: 'pack-cache-keep-warm',
+    name: 'Cache Keep-Warm',
+    enabled: true,
+    action: 'observe',
+    trigger: { kind: 'idle', afterMinutes: 4, maxPings: 3, minTokens: 50000 },
+    prepare: { kind: 'warmup', prompt: 'Cache keep-alive. Reply OK and nothing else.', maxTokens: 16, timeoutMs: 30000 },
+    coalesce: { everySteps: 1 },
+  }
+  const warmProps = {
+    ...PROPS,
+    useProfileDefaults: (sel) => sel({ status: 'ready', value: { rules: [warmRule], maxAutoTurns: 3 } }),
+  }
+  // Collapsed dock header already displays the visible badge.
+  const collapsed = await renderLoop(Dock, warmProps)
+  assert.match(textOf(collapsed), /Warm-up on/, 'visible badge shown even while dock is collapsed')
+  // Opening the dock shows the warning callout explaining how to stop and inspect pings.
+  const expanded = await openDock(Dock, warmProps)
+  assert.match(textOf(expanded), /Cache warm-up is armed for this session/)
+})
 test('adding a rule from the dock sends a finished rule, never typed JSON', async () => {
   states = []
   refs = []

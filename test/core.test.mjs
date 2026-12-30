@@ -30,6 +30,7 @@ import {
   normalizeRule,
   parseCommand,
   preparerLabel,
+  providerMatches,
   renderTemplate,
   renderUserMessageList,
   resolveToolRestriction,
@@ -1195,4 +1196,46 @@ test('collectTurnDiffs bounds huge single-file changes and large multi-file turn
   const capped = collectTurnDiffs(manyEvents, { maxEntryChars: 400, maxTotalChars: 1200 })
   assert.ok(capped.length < 2200, 'total output stays strictly bounded')
   assert.match(capped, /\.\.\. \(\d+ additional diff section\(s\) omitted for size: src\/file-/)
+})
+
+test('idle trigger, warmup preparer, providerMatches, and lastCacheActive fold', () => {
+  const rule = normalizeRule({
+    id: 'warm-1',
+    action: 'observe',
+    trigger: { kind: 'idle', afterMinutes: 4, maxPings: 3, minTokens: 50000, providers: [' Claude ', 'claude', 'zai'] },
+    prepare: { kind: 'warmup', maxTokens: 16, timeoutMs: 30000 },
+  })
+  assert.deepEqual(rule.trigger.providers, ['Claude', 'zai'])
+  assert.match(triggerLabel(rule.trigger), /After 4 min idle \(max 3, ≥50K tok, Claude\/zai\)/)
+  assert.equal(preparerLabel(rule.prepare), 'exact-prefix warm-up')
+
+  // warmup must be observe-only so it never injects into chat or wakes an idle agent
+  assert.throws(() => normalizeRule({
+    id: 'bad-warm',
+    action: 'guide',
+    trigger: { kind: 'idle' },
+    prepare: { kind: 'warmup' },
+  }), /must use action 'observe'/)
+
+  // providerMatches is provider-neutral literal matching (no regex)
+  assert.equal(providerMatches(undefined, 'anything'), true)
+  assert.equal(providerMatches([], 'anything'), true)
+  assert.equal(providerMatches(['claude'], 'claude'), true)
+  assert.equal(providerMatches(['claude'], 'CLAUDE-sub'), true)
+  assert.equal(providerMatches(['claude'], 'anthropic'), false)
+
+  // lastCacheActive tracks cache activity from canonical TokenUsage and resets on compaction/model switch
+  const st = createState()
+  applyEvent(st, at(1, 'assistant/message', { usage: { inputTokens: 60000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 } }))
+  assert.equal(st.lastCacheActive, false)
+  applyEvent(st, at(2, 'assistant/message', { usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 55000, cacheWriteTokens: 5000 } }))
+  assert.equal(st.lastCacheActive, true)
+  applyEvent(st, at(3, 'model/selection', { provider: 'other', model: 'm2' }))
+  assert.equal(st.lastCacheActive, false)
+  applyEvent(st, at(4, 'assistant/message', { usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 55000 } }))
+  assert.equal(st.lastCacheActive, true)
+  applyEvent(st, at(5, 'compaction/start', { compactionId: 'c1' }))
+  applyEvent(st, at(6, 'compaction/summary', { compactionId: 'c1', summary: [{ type: 'text', text: 's' }] }))
+  applyEvent(st, at(7, 'compaction/end', { compactionId: 'c1' }))
+  assert.equal(st.lastCacheActive, false)
 })

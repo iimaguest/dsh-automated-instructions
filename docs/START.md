@@ -1,4 +1,4 @@
-# Automated instructions · 0.6.3
+# Automated instructions · 0.6.4
 
 Open **Plugins → Automated instructions**, then click **Automated instructions** under **Components**. Choose a pack, preview its instruction, then **Add to draft**. Scroll to **Default rules**, adjust the cadence if needed and **Save**. These are profile defaults. The composer dock and `/automated` commands affect just the open conversation. A session override wins until `/automated reset`.
 
@@ -6,7 +6,7 @@ Only the built-in compaction reminder starts enabled. It restores bounded user t
 
 ## Choose a small set
 
-All 31 packs are grouped below by failure mode and cost (**Free** = template or standing rule with no extra model call; **Paid** = additional model call or subagent). Pick one per failure mode rather than stacking overlapping bundles and standalones. For cross-family detached reviews on DSH 0.4+, set a different provider/model under **Plugins → Automated instructions → Models → Detached checks**.
+All 32 packs are grouped below by failure mode and cost (**Free** = template or standing rule with no extra model call; **Paid** = additional model call or subagent). Pick one per failure mode rather than stacking overlapping bundles and standalones. For cross-family detached reviews on DSH 0.4+, set a different provider/model under **Plugins → Automated instructions → Models → Detached checks**.
 
 ### Compaction & long sessions
 
@@ -18,6 +18,7 @@ All 31 packs are grouped below by failure mode and cost (**Free** = template or 
 | Pre-Compaction Prep | Free | Rising-edge reminder at 90% of DSH’s compaction threshold |
 | Post-Compaction Drift Check | Paid | Warm-cache pre-compaction prefix check 10 steps after compaction (included in `Long-Session Autopilot`) |
 | Proactive Compaction | Paid | Detached check after a clean stop turn (≥60% threshold, ≥4 steps) triggering idle compaction (included in `Long-Session Autopilot`) |
+| Cache Keep-Warm | Paid (`observe`) | Opt-in, provider-neutral KV-cache keep-warm while idle (≥50K tokens, max 3 exact-prefix pings every 4 min, exact same model/tools/system, never the auxiliary model). Self-verifies `cacheReadTokens`, auto-pauses on miss/compaction/model-switch, and shows a visible **Warm-up on** badge in the composer dock |
 | Long-Session Autopilot | Paid | 4 coordinated lifecycle rules: 85% `pre-compaction` prep, `Proactive Compaction`, `Post-Compaction Drift Check`, and `max-tokens` continuation |
 | Token Saver | Free | On crossing 64,000 reported prompt tokens |
 

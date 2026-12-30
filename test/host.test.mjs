@@ -3674,3 +3674,191 @@ test('Diff-Only Sabotage Auditor runs detached on turn-stopping after edits usin
   assert.equal(h.calls[0].kind, 'steer')
   assert.match(h.calls[0].message.content[0].text, /auth\.js now returns true on failure/)
 })
+
+test('Cache Keep-Warm sends bounded exact-prefix pings while idle, self-verifies cacheReadTokens, and halts on miss/model-switch/compaction', async () => {
+  const realSetInterval = globalThis.setInterval
+  const realClearInterval = globalThis.clearInterval
+  const realNow = Date.now
+  let tickFn = null
+  let fakeNow = 1_700_000_000_000
+  globalThis.setInterval = (fn) => { tickFn = fn; return { unref() {} } }
+  globalThis.clearInterval = () => { tickFn = null }
+  Date.now = () => fakeNow
+
+  try {
+    const h = harness()
+    const get = h.ctx.get
+    const warmupCalls = []
+    let nextUsage = { inputTokens: 100, outputTokens: 3, cacheReadTokens: 80000, cacheWriteTokens: 20 }
+    const llm = {
+      stream: async function* (options) {
+        warmupCalls.push(options)
+        yield { type: 'text-delta', index: 0, text: 'OK' }
+        yield { type: 'usage', usage: nextUsage }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }
+    let currentSelection = { provider: 'claude', model: 'claude-opus-5-6', reasoningEffort: 'high' }
+    h.agent.model = { current: () => currentSelection }
+    h.ctx.get = (name) => (name === 'llm' ? llm : get(name))
+
+    // Configure Cache Keep-Warm with maxPings: 2, afterMinutes: 4, minTokens: 50000
+    const rules = packRules('cache-keep-warm').map((r) => ({
+      ...r,
+      trigger: { ...r.trigger, maxPings: 2 },
+    }))
+    await apply(h.ctx, baseConfig(rules))
+    await settle()
+
+    const capturedTools = [{ name: 'read', parameters: {} }]
+    const capturedHistory = { tools: capturedTools, updates: [] }
+    const capturedMessages = [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }]
+
+    // Turn 1: simulate a real main-loop request capture + cache-active usage >= 50K + clean turn end.
+    h.append('turn/start', { turn: 1 })
+    h.emit('llm/stream', {
+      sessionId: h.st.id,
+      provider: 'claude',
+      model: 'claude-opus-5-6',
+      reasoningEffort: 'high',
+      system: 'sys-prompt',
+      tools: capturedTools,
+      toolHistory: capturedHistory,
+      messages: capturedMessages,
+    }, () => {})
+    h.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: { content: [{ type: 'text', text: 'Done.' }] },
+      usage: { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 80000, cacheWriteTokens: 500 },
+      finishReason: { kind: 'stop' },
+    })
+    h.append('step/end', { turn: 1, step: 1 })
+    h.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await settle()
+
+    // Before 4 minutes: nothing fires.
+    fakeNow += 3 * 60_000
+    tickFn()
+    await settle()
+    assert.equal(warmupCalls.length, 0)
+
+    // At 4 minutes: Ping #1 fires with byte-identical prefix and exact model (never mutating capturedMessages).
+    fakeNow += 2 * 60_000
+    tickFn()
+    await settle()
+    assert.equal(warmupCalls.length, 1)
+    assert.equal(warmupCalls[0].provider, 'claude')
+    assert.equal(warmupCalls[0].model, 'claude-opus-5-6')
+    assert.equal(warmupCalls[0].reasoningEffort, 'high')
+    assert.equal(warmupCalls[0].system, 'sys-prompt')
+    assert.deepEqual(warmupCalls[0].tools, capturedTools)
+    assert.equal(warmupCalls[0].toolHistory, capturedHistory)
+    assert.equal(warmupCalls[0].maxTokens, 16)
+    assert.equal(warmupCalls[0].sessionId, h.st.id)
+    assert.equal(warmupCalls[0].purpose, 'automated-instructions:cache-warmup')
+    assert.equal(capturedMessages.length, 1, 'captured main messages are never mutated')
+    assert.equal(h.calls.length, 0, 'warm-up never injects into main chat or wakes the agent')
+
+    // At 8 minutes: Ping #2 fires and hits cap (2/2).
+    fakeNow += 4 * 60_000
+    tickFn()
+    await settle()
+    assert.equal(warmupCalls.length, 2)
+
+    // At 12 minutes: cap reached, no Ping #3.
+    fakeNow += 4 * 60_000
+    tickFn()
+    await settle()
+    assert.equal(warmupCalls.length, 2)
+
+    // Turn 2: test self-verification auto-pause on cache miss!
+    nextUsage = { inputTokens: 81000, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0 }
+    h.append('turn/start', { turn: 2 })
+    h.emit('llm/stream', {
+      sessionId: h.st.id,
+      provider: 'claude',
+      model: 'claude-opus-5-6',
+      reasoningEffort: 'high',
+      system: 'sys-prompt',
+      tools: capturedTools,
+      toolHistory: capturedHistory,
+      messages: capturedMessages,
+    }, () => {})
+    h.append('assistant/message', {
+      turn: 2,
+      step: 1,
+      message: { content: [{ type: 'text', text: 'Next.' }] },
+      usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 80000 },
+      finishReason: { kind: 'stop' },
+    })
+    h.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    await settle()
+
+    fakeNow += 4 * 60_000
+    tickFn()
+    await settle()
+    assert.equal(warmupCalls.length, 3, 'ping #1 of turn 2 ran')
+    // Ping #1 missed cache -> Ping #2 MUST be halted automatically!
+    fakeNow += 4 * 60_000
+    tickFn()
+    await settle()
+    assert.equal(warmupCalls.length, 3, 'halted remaining pings immediately after cache miss')
+    const dump = JSON.parse((await h.command('dump')).text)
+    assert.match(dump.observations.at(-1).text, /cache miss.*paused remaining pings/)
+
+    // Turn 3: compaction/start cancels armed idle warm-up timer (cooperation with Proactive Compaction).
+    h.append('turn/start', { turn: 3 })
+    h.emit('llm/stream', {
+      sessionId: h.st.id,
+      provider: 'claude',
+      model: 'claude-opus-5-6',
+      reasoningEffort: 'high',
+      system: 'sys-prompt',
+      messages: capturedMessages,
+    }, () => {})
+    h.append('assistant/message', {
+      turn: 3,
+      step: 1,
+      message: { content: [{ type: 'text', text: 'Done 3.' }] },
+      usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 80000 },
+      finishReason: { kind: 'stop' },
+    })
+    h.append('turn/end', { turn: 3, reason: { kind: 'completed' } })
+    h.append('compaction/start', { compactionId: 'c-idle' })
+    await settle()
+    fakeNow += 5 * 60_000
+    tickFn()
+    await settle()
+    assert.equal(warmupCalls.length, 3, 'compaction/start cancelled idle warm-up timer')
+
+    // Turn 4: switching reasoning effort before idle tick prevents warming stale prefix.
+    h.append('turn/start', { turn: 4 })
+    h.emit('llm/stream', {
+      sessionId: h.st.id,
+      provider: 'claude',
+      model: 'claude-opus-5-6',
+      reasoningEffort: 'high',
+      system: 'sys-prompt',
+      messages: capturedMessages,
+    }, () => {})
+    h.append('assistant/message', {
+      turn: 4,
+      step: 1,
+      message: { content: [{ type: 'text', text: 'Done 4.' }] },
+      usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 80000 },
+      finishReason: { kind: 'stop' },
+    })
+    h.append('turn/end', { turn: 4, reason: { kind: 'completed' } })
+    currentSelection = { provider: 'claude', model: 'claude-opus-5-6', reasoningEffort: 'xhigh' }
+    await settle()
+    fakeNow += 5 * 60_000
+    tickFn()
+    await settle()
+    assert.equal(warmupCalls.length, 3, 'reasoningEffort mismatch prevented stale warm-up')
+  } finally {
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+    Date.now = realNow
+  }
+})

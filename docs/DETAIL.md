@@ -92,6 +92,7 @@ occurrence fires once per session.
 | `turn-stopping` | `maxPerTurn` (default 1), `minSteps` (default 0), `afterEdits?` | awaited on `agent/turn-stopping` right before a turn closes; steering here continues the same turn (fail-open) | `turn-stopping:<turn>:<count>` |
 | `active` | `everyMs` | active time crosses a multiple (sampled at step and turn boundaries) | `active:<n>` |
 | `clock` | `everyMinutes` or `at: 'HH:MM'` | the wall clock reaches the deadline | `wall:<iso>` |
+| `idle` | `afterMinutes` (default 4), `maxPings` (default 3), `minTokens` (default 50000), `providers?` | while idle after a clean `turn/end` with a valid prefix above `minTokens` (resets on new turn, compaction, prune, or model switch) | `idle:<turn>:<ping>` |
 | `compaction` | — | a compaction ends cleanly after writing a summary | `compaction:<id>` |
 | `pre-compaction` | `percent` (default 90) | step-end context crosses `percent`% of DSH’s actual compaction threshold (rising edge, below 100% when auto-compaction is on) | `pre-compaction:<count>:<percent>:<step>` |
 | `post-compaction` | `afterSteps` (default 10), `maxAgeMinutes` (default 5) | `afterSteps` steps after a clean compaction, within `maxAgeMinutes` of the last pre-compaction LLM call | `post-compaction:<id>:<afterSteps>` |
@@ -194,11 +195,16 @@ Notes:
   or any `meta.diffs[].path`. Unfiltered rules also see successful add-only
   patches without a diff. Shell edits are not file-tool events. A rejected
   operation is ignored unless a patch reports applied changes.
-- `clock` is the only trigger driven by a timer rather than an event. It is
-  checked every 30 seconds for loaded sessions (default interval 30 minutes).
+- `clock` and `idle` are driven by a timer (checked every 30 seconds for loaded
+  sessions). `clock` defaults to 30 minutes (or daily `at`). `idle` arms only
+  after a clean `turn/end` (`completed` or `max-tokens`) when a valid prefix
+  request exists, fires up to `maxPings` times spaced `afterMinutes` apart while
+  the session stays idle above `minTokens` (and matches optional literal
+  `providers`), and immediately resets on `turn/start`, `compaction/start`,
+  `compaction/prune`, `image/offload`, `model/selection`, or an aborted turn.
   Active-time rules default to five minutes and sample elapsed turn time at step
   boundaries as well as turn end, so long turns reach them promptly. A headless
-  run exits at quiescence, so treat `clock` as a Web-profile trigger.
+  run exits at quiescence, so treat `clock` and `idle` as Web/Desktop triggers.
 
 ## 4. Preparers
 
@@ -335,6 +341,29 @@ the exact pre-compaction `tools`, `toolHistory`, `system`, and `messages` prefix
 intact to maximize KV-cache reuse. Any accidental tool call or non-`stop` finish
 is dropped without execution; literal `NONE` / `no_action` stays silent; plain-text
 advice is delivered into the live compacted session.
+
+### `warmup`
+
+```yaml
+prepare:
+  kind: warmup
+  prompt: Cache keep-alive. Reply OK and nothing else.
+  maxTokens: 16
+  timeoutMs: 30000
+```
+
+Provider-neutral exact-prefix KV-cache warm-up (zero third-party plugin
+dependencies; requires `action: observe`). Replays the session's last captured
+main-loop request (`provider`, `model`, `reasoningEffort`, `system`, `tools`,
+`toolHistory`, `messages`, `sessionId`) verbatim with
+`purpose: 'automated-instructions:cache-warmup'` and capped output (`maxTokens`,
+default `16`). Never routes through the auxiliary-model slot and never warms a
+stale/switched model (re-verifies active model and reasoning effort before
+sending). Checks DSH's canonical `TokenUsage` returned by the warm-up stream
+itself: refreshes the prefix timestamp on a cache hit (`cacheReadTokens >= 50%`
+of prompt) and immediately halts remaining pings on a cache miss so quota is
+never wasted on expired or stateless routes. Always shows a visible **Warm-up on**
+badge in the composer dock while armed.
 
 ### `spawn` / `fork`
 
