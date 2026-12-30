@@ -602,7 +602,7 @@ test('the dock edit command changes a rule and the edit outlives a defaults chan
   assert.equal(after.name, 'Second')
   assert.equal(after.trigger, 'steps')
   assert.deepEqual(after.rule.trigger, { kind: 'steps', every: 2 })
-  assert.deepEqual(after.action, { start: 'hard', text: 'soft', injection: 'hard' })
+  assert.equal(after.action, 'steer')
 
   // The defaults move on; the session's edit stays.
   config.rules = [{ ...rule, prepare: { kind: 'template', template: 'from defaults' } }]
@@ -2199,10 +2199,20 @@ test('createConfig wraps ~standard validation so invalid rule definitions fail b
       id: 'good-compact',
       trigger: { kind: 'manual' },
       prepare: { kind: 'template', template: 'compact' },
-      action: { kind: 'compact' },
+      action: 'compact',
     }],
   })
   assert.equal(good.issues, undefined)
+
+  const rawSwitch = Config['~standard'].validate({
+    rules: [{
+      id: 'bad-raw-action',
+      trigger: { kind: 'steps' },
+      prepare: { kind: 'template', template: 'hi' },
+      action: { start: 'soft', text: 'hard', injection: 'hard' },
+    }],
+  })
+  assert.ok(Array.isArray(rawSwitch.issues) && rawSwitch.issues.length > 0)
 })
 
 test('tool-pre/tool-post match full >4000-char payloads and enforce deny > ask > observe/guide precedence', async () => {

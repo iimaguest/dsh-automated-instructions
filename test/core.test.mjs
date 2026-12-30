@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  ACTION_PRESETS,
+  ACTION_KINDS,
   CONFIG_LIMITS,
   SETTINGS_TOOL_NAME,
   SOURCE_KIND,
@@ -45,7 +45,7 @@ test('default config ships the reminder on and the correlator off', () => {
   assert.equal(config.rules.length, 2)
   const reminder = config.rules.find((rule) => rule.id === 'compact-reminder')
   assert.equal(reminder.enabled, true)
-  assert.deepEqual(reminder.action, ACTION_PRESETS.guide)
+  assert.equal(reminder.action, 'guide')
   assert.equal(reminder.trigger.kind, 'compaction')
   const correlator = config.rules.find((rule) => rule.id === 'compact-check')
   assert.equal(correlator.enabled, false)
@@ -55,7 +55,7 @@ test('default config ships the reminder on and the correlator off', () => {
 test('rules validate loudly', () => {
   assert.throws(() => normalizeRule({ id: 'x', trigger: { kind: 'nope' }, prepare: { kind: 'template', template: 't' } }), /trigger\.kind/)
   assert.throws(() => normalizeRule({ id: 'x', trigger: { kind: 'steps' }, prepare: { kind: 'template' } }), /prepare\.template/)
-  assert.throws(() => normalizeRule({ id: 'x', trigger: { kind: 'steps' }, prepare: { kind: 'template', template: 't' }, action: { start: 'hard', text: 'soft', injection: 'soft' } }), /hard start/)
+  assert.throws(() => normalizeRule({ id: 'x', trigger: { kind: 'steps' }, prepare: { kind: 'template', template: 't' }, action: { start: 'hard', text: 'soft', injection: 'soft' } }), /rules\[0\]\.action: must be one of/)
   assert.throws(() => normalizeConfig({ rules: [
     { id: 'a', trigger: { kind: 'steps' }, prepare: { kind: 'template', template: 't' } },
     { id: 'a', trigger: { kind: 'steps' }, prepare: { kind: 'template', template: 't' } },
@@ -63,16 +63,20 @@ test('rules validate loudly', () => {
   assert.throws(() => normalizeConfig({ maxAutoTurns: -1 }), /maxAutoTurns/)
 })
 
-test('action presets resolve to three switches', () => {
+test('actions use canonical preset names and reject raw switch objects', () => {
+  assert.deepEqual([...ACTION_KINDS], ['guide', 'steer', 'stand', 'compact', 'observe', 'deny', 'ask', 'block'])
   const rule = normalizeRule({
     id: 'a', trigger: { kind: 'steps' }, prepare: { kind: 'template', template: 't' }, action: 'steer',
   })
-  assert.deepEqual(rule.action, { start: 'hard', text: 'soft', injection: 'hard' })
-  const custom = normalizeRule({
+  assert.equal(rule.action, 'steer')
+  assert.throws(() => normalizeRule({
     id: 'b', trigger: { kind: 'steps' }, prepare: { kind: 'template', template: 't' },
     action: { start: 'soft', text: 'hard', injection: 'hard' },
-  })
-  assert.equal(custom.action.text, 'hard')
+  }), /must be one of/)
+  assert.throws(() => normalizeRule({
+    id: 'c', trigger: { kind: 'manual' }, prepare: { kind: 'template', template: 't' },
+    action: { kind: 'compact' },
+  }), /must be one of/)
 })
 
 test('fold counts admitted steps, turns, tools, tokens and active time', () => {
@@ -720,8 +724,7 @@ test('turn-stop gates on completed stop turn, minPercent of compaction threshold
   const rule = normalizeConfig({
     rules: [{ id: 'proactive', trigger: { kind: 'turn-stop', minPercent: 60, minSteps: 3 }, action: 'compact', prepare: { kind: 'template', template: 'ok' } }],
   }).rules[0]
-  assert.deepEqual(rule.action, { kind: 'compact' })
-  assert.deepEqual(normalizeRule({ id: 'c2', trigger: { kind: 'manual' }, action: { kind: 'compact' }, prepare: { kind: 'template', template: 'x' } }).action, { kind: 'compact' })
+  assert.equal(rule.action, 'compact')
   assert.throws(() => normalizeRule({ id: 'bad4', trigger: { kind: 'turn-stop', minPercent: 100 }, prepare: { kind: 'template', template: 'x' } }))
 
   const state = createState()
@@ -803,9 +806,7 @@ test('active trigger samples elapsed turn time at step/end as well as turn/end',
 
 test('observe action normalizes without custom session events, and settings decisions fold via stock tool events', () => {
   const r1 = normalizeRule({ id: 'obs', trigger: { kind: 'steps' }, prepare: { kind: 'template', template: 'noted' }, action: 'observe' })
-  assert.deepEqual(r1.action, { kind: 'observe' })
-  const r2 = normalizeRule({ id: 'obs2', trigger: { kind: 'manual' }, prepare: { kind: 'template', template: 'x' }, action: { kind: 'observe' } })
-  assert.deepEqual(r2.action, { kind: 'observe' })
+  assert.equal(r1.action, 'observe')
 
   let state = createSessionState()
   const unknown = foldSessionState(state, {
@@ -901,7 +902,7 @@ test('tool-pre and tool-post triggers validate filters and in-seam actions', () 
     prepare: { kind: 'template', template: 'Refusing destructive rm -rf.' },
     action: 'deny',
   })
-  assert.deepEqual(preDeny.action, { kind: 'deny' })
+  assert.equal(preDeny.action, 'deny')
   assert.equal(triggerLabel(preDeny.trigger), 'Before bash runs matching "rm -rf"')
 
   const preAsk = normalizeRule({
@@ -909,14 +910,14 @@ test('tool-pre and tool-post triggers validate filters and in-seam actions', () 
     prepare: { kind: 'template', template: 'Confirm bash command.' },
     action: 'ask',
   })
-  assert.deepEqual(preAsk.action, { kind: 'ask' })
+  assert.equal(preAsk.action, 'ask')
 
   const postBlock = normalizeRule({
     id: 'block-err', trigger: { kind: 'tool-post', name: 'bash', onlyErrors: true, match: 'timeout' },
     prepare: { kind: 'template', template: 'Command timed out; inspect logs.' },
     action: 'block',
   })
-  assert.deepEqual(postBlock.action, { kind: 'block' })
+  assert.equal(postBlock.action, 'block')
   assert.equal(triggerLabel(postBlock.trigger), 'After bash runs (errors) matching "timeout"')
 
   // Incompatible trigger/action pairings fail loudly at config load.
@@ -1036,7 +1037,7 @@ test('single-tools counts steps in a row with exactly one call and starts over w
 
 test('always, command and trial rules validate what they need', () => {
   const rule = (patch) => normalizeRule({ id: 'r', trigger: { kind: 'steps' }, prepare: { kind: 'template', template: 't' }, ...patch })
-  assert.equal(rule({ trigger: { kind: 'always' }, action: 'stand' }).action.injection, 'soft')
+  assert.equal(rule({ trigger: { kind: 'always' }, action: 'stand' }).action, 'stand')
   assert.throws(() => rule({ trigger: { kind: 'always' }, action: 'guide' }), /needs action 'stand'/)
   assert.throws(() => rule({ trigger: { kind: 'always' }, action: 'stand', prepare: { kind: 'detached', prompt: 'p' } }), /needs action 'stand'/)
   assert.deepEqual(rule({ prepare: { kind: 'command', run: 'npm test', timeoutMs: 5000 } }).prepare, { kind: 'command', run: 'npm test', timeoutMs: 5000 })

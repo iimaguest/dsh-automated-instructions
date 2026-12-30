@@ -159,30 +159,20 @@ where a session has made an explicit override in its dock.
 
 Full schema: [docs/DETAIL.md](docs/DETAIL.md).
 
-## The three action switches
+## Actions
 
-Every rule answers three independent questions. `action` is either a preset or
-an explicit object:
+Every rule uses one of eight named actions:
 
-| preset | start | text | injection |
-| --- | --- | --- | --- |
-| `guide` | soft | soft | hard *(on `tool-post`, attaches via `additionalContexts`)* |
-| `steer` | hard | soft | hard *(on `turn-stopping`, continues the same turn)* |
-| `stand` | soft | soft | soft |
-| `compact` | *(harness)* | — | queues compaction at earliest safe boundary (`agent/pre-step` if running, `compactNow` if idle; no chat message) |
-| `observe` | *(log only)* | — | keeps the note in rule status and `/automated dump`, and appends to `~/.dsh/logs/automated-instructions.log` without writing to model context or the session log |
-| `deny` | *(in-seam `tool-pre`)* | — | synchronously denies the matching tool call before dispatch with the prepared text as reason |
-| `ask` | *(in-seam `tool-pre`)* | — | synchronously escalates the matching tool call to user approval with the prepared text as reason |
-| `block` | *(in-seam `tool-post`)* | — | synchronously replaces the matching tool result with an error carrying corrective feedback |
-
-- **start** — may this firing wake an idle agent? `hard` may steer into a new
-  turn; `soft` only ever joins work the agent is already doing.
-- **text** — may the plugin annotate the prepared body, for example with the
-  step that generated it when coalescing delivered it late? `hard` means the
-  author's text is used unmodified.
-- **injection** — `hard` queues a plugin-attributed message; `soft` contributes
-  to DSH's runtime context. Changes append a snapshot, not a rewritten system
-  prefix. See [cost and cache behavior](docs/START.md#cost-and-frequency).
+| action | behavior |
+| --- | --- |
+| `guide` | queues a durable plugin-attributed message at the next step boundary without waking an idle agent (on `tool-post`, attaches via `additionalContexts`) |
+| `steer` | delivers as steering at the next step boundary and may wake an idle agent (on `turn-stopping`, continues the same turn) |
+| `stand` | contributes to DSH's runtime context; changes append a snapshot without rewriting the system prefix (see [cost and cache behavior](docs/START.md#cost-and-frequency)) |
+| `compact` | harness action: queues compaction at the earliest safe boundary (`agent/pre-step` if running, `compactNow` if idle; no chat message) |
+| `observe` | record-only: keeps the note in rule status and `/automated dump`, and appends to `~/.dsh/logs/automated-instructions.log` without writing to model context or the session log |
+| `deny` | in-seam `tool-pre` hard gate: synchronously denies the matching tool call before dispatch with the prepared text as reason |
+| `ask` | in-seam `tool-pre` hard gate: synchronously escalates the matching tool call to user approval with the prepared text as reason |
+| `block` | in-seam `tool-post` hard gate: synchronously replaces the matching tool result with an error carrying corrective feedback |
 
 After a stopped or failed turn, or when the idle wake budget is exhausted,
 the plugin uses `inject` instead of `steer`. This does not wake an idle agent.
@@ -194,9 +184,9 @@ The default budget is three idle wake requests, not a cap on model usage.
 One means no extra delay. Model checks are throttled before making the request.
 The first firing of a rule is immediate; later firings replace the waiting text
 (newest wins) and are delivered at the first step boundary where the rule is
-eligible again. When a rule allows soft text, the delivered reminder gains one
-line naming the step it was generated at and the step it was delivered at, so
-the model can tell that the steps between have already run.
+eligible again. When a delayed message is delivered after the step that
+generated it, the reminder gains one line naming both steps so the model can
+tell that the steps between have already run.
 
 There is no max-firing count. Coalescing is the whole rate limit, and it never
 drops user steering.

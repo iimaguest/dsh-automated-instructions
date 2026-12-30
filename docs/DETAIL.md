@@ -11,7 +11,7 @@ wall clock               ─┴→ trigger (pure, deterministic)
                                 → occurrence id
                                 → preparer (template | command | prefix | detached | pre-compaction | spawn | fork)
                                 → body
-                                → action (start / text / injection)
+                                → action (guide | steer | stand | compact | observe | deny | ask | block)
                                 → delivery
 ```
 
@@ -381,32 +381,25 @@ unless it already is a system reminder.
 
 ## 5. Actions and guards
 
-| preset | start | text | injection |
-| --- | --- | --- | --- |
-| `guide` | soft | soft | hard |
-| `steer` | hard | soft | hard |
-| `stand` | soft | soft | soft |
-| `compact` | *(harness maintenance)* | — | runs `compactIfNeeded` at next `agent/pre-step` if running, or `compactNow` when `idle` (no chat message injected; uses native compaction card) |
-| `observe` | *(record only)* | — | records the note in rule status, `/automated dump` (last 50), and `~/.dsh/logs/automated-instructions.log` without messaging the agent, touching prompt context, or writing custom session events |
-| `deny` | *(in-seam `tool-pre`)* | — | returns `{ kind: 'deny', reason }` in `tools/pre-execute` (valid only with `tool-pre`) |
-| `ask` | *(in-seam `tool-pre`)* | — | returns `{ kind: 'ask', reason }` in `tools/pre-execute` (valid only with `tool-pre`) |
-| `block` | *(in-seam `tool-post`)* | — | returns `{ kind: 'block', feedback }` in `tools/post-execute` (valid only with `tool-post`) |
+Every rule uses one of eight canonical action names:
 
-- `injection: hard` — the body becomes a durable `user/message` with this
-  plugin's source (see §8).
-- `injection: soft` — the body becomes a required `systemPrompt.context`
-  contribution. DSH appends a user-role runtime snapshot when context changes;
-  it does not edit the system prefix. An empty result clears the contribution.
-  Older snapshots stay in history until replaced or pruned.
-- `start: hard` — delivery uses `agent.steer`, which may wake an idle agent.
-- `start: soft` — delivery uses `agent.inject`, which never wakes.
+| action | delivery | notes |
+| --- | --- | --- |
+| `guide` | `agent.inject` (or `additionalContexts` on `tool-post`) | durable `user/message` with this plugin's source (§8); never wakes an idle agent |
+| `steer` | `agent.steer` (or continues the turn on `turn-stopping`) | durable `user/message` that may wake an idle agent, subject to the wake guards below |
+| `stand` | `systemPrompt.context` contribution | DSH appends a user-role runtime snapshot when context changes without editing the system prefix; an empty result clears the contribution; older snapshots remain until replaced or pruned |
+| `compact` | harness compaction | runs `compactIfNeeded` at next `agent/pre-step` if running, or `compactNow` when `idle` (no chat message injected; uses native compaction card) |
+| `observe` | record only | records the note in rule status, `/automated dump` (last 50), and `~/.dsh/logs/automated-instructions.log` without messaging the agent, touching prompt context, or writing custom session events |
+| `deny` | in-seam `tool-pre` | returns `{ kind: 'deny', reason }` in `tools/pre-execute` (valid only with `tool-pre`) |
+| `ask` | in-seam `tool-pre` | returns `{ kind: 'ask', reason }` in `tools/pre-execute` (valid only with `tool-pre`) |
+| `block` | in-seam `tool-post` | returns `{ kind: 'block', feedback }` in `tools/post-execute` (valid only with `tool-post`) |
 
-`text: soft` lets the plugin add the coalescing line from §6. `text: hard`
-delivers the author's text unmodified.
+When a `guide` or `steer` message is delivered after the step that generated it,
+the plugin appends the coalescing staleness line from §6.
 
 ### Wake guards
 
-A hard start uses the non-waking next-step inbox instead of requesting a wake
+A `steer` action uses the non-waking next-step inbox instead of requesting a wake
 when any of these hold:
 
 1. The agent is **idle** and the user stopped the last turn

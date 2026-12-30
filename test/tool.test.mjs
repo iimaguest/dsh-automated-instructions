@@ -19,8 +19,6 @@ import {
 } from '../lib/tool.js'
 import { defaultRules, normalizeRule } from '../lib/core.js'
 
-const GUIDE = { start: 'soft', text: 'soft', injection: 'hard' }
-
 function values(overrides = {}) {
   return {
     maxAutoTurns: 3,
@@ -210,25 +208,35 @@ test('an unknown action lists the accepted ones', () => {
 // Composition helpers
 // ---------------------------------------------------------------------------
 
-test('composeRule accepts a complete rule object', () => {
+test('composeRule accepts a complete rule object and rejects raw switch actions on validation', () => {
   const rule = composeRule(undefined, {
     rule: {
       id: 'hand-written',
       name: 'Hand written',
       trigger: { kind: 'clock' },
       prepare: { kind: 'template', template: 'TEXT: tick' },
-      action: { start: 'soft', text: 'soft', injection: 'soft' },
+      action: 'stand',
     },
   }, [])
   assert.equal(rule.id, 'hand-written')
   assert.equal(presetName(rule.action), 'stand')
+
+  fails(() => planSettingsAction({
+    action: 'add',
+    rule: {
+      id: 'raw-switch',
+      trigger: { kind: 'clock' },
+      prepare: { kind: 'template', template: 'TEXT: tick' },
+      action: { start: 'soft', text: 'soft', injection: 'soft' },
+    },
+  }, values()), 'AUTOMATED_SETTINGS_INVALID_RULE')
 })
 
-test('presetName maps the switch objects back to stored names', () => {
+test('presetName validates canonical action names and rejects raw objects', () => {
   assert.equal(presetName('guide'), 'guide')
-  assert.equal(presetName(GUIDE), 'guide')
-  assert.equal(presetName({ start: 'soft', text: 'soft', injection: 'soft' }), 'stand')
-  assert.equal(presetName({ start: 'hard', text: 'soft', injection: 'soft' }), undefined)
+  assert.equal(presetName('stand'), 'stand')
+  assert.equal(presetName({ start: 'soft', text: 'soft', injection: 'hard' }), undefined)
+  assert.equal(presetName({ kind: 'observe' }), undefined)
   assert.equal(presetName(undefined), undefined)
 })
 
@@ -426,7 +434,6 @@ test('editing reviewer prompts preserves preparer type and exposes previews', as
     rule_action:'observe', text:'Note progress.',
   },values())
   assert.equal(presetName(obs.values.rules.at(-1).action),'observe')
-  assert.equal(presetName({kind:'observe'}),'observe')
   const stopping = planSettingsAction({
     action:'add', id:'gate', trigger_kind:'turn-stopping', trigger:{maxPerTurn:2,minSteps:1},
     rule_action:'steer', text:'Check before finishing.',
@@ -796,7 +803,7 @@ test('tool guardrails close ask widening, turn-reasons/step-tools loops, scope-s
   const applied = planSettingsAction({ action: 'apply_pack', id: 'stay-on-track' }, { rules: [] })
   const normalizedRules = applied.values.rules.map(r => ({
     ...r,
-    action: { start: 'soft', text: 'soft', injection: 'hard' },
+    action: 'guide',
     source: 'automation',
     requires: [],
   }))

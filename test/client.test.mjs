@@ -153,16 +153,13 @@ const SETTINGS_SCHEMA = {
   },
 }
 
-const GUIDE = { start: 'soft', text: 'soft', injection: 'hard' }
-const STEER = { start: 'hard', text: 'soft', injection: 'hard' }
-
 const RULE_A = {
   id: 'compact-reminder',
   name: 'Compaction reminder',
   enabled: true,
   trigger: { kind: 'compaction' },
   prepare: { kind: 'template', template: 'TEXT: These are the user messages, verbatim.' },
-  action: GUIDE,
+  action: 'guide',
   coalesce: { everySteps: 1 },
 }
 const RULE_B = {
@@ -171,7 +168,7 @@ const RULE_B = {
   enabled: false,
   trigger: { kind: 'steps' },
   prepare: { kind: 'template', template: 'TEXT: Keep going.' },
-  action: STEER,
+  action: 'steer',
   coalesce: { everySteps: 3 },
 }
 

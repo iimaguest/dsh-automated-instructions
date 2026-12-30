@@ -217,16 +217,7 @@ window.__ModuleLoader__.load({
       { value: 'ask', label: '🛡 Ask approval', hint: 'Hard gate (tool-pre only): asks user approval on every matching tool call synchronously — never coalesced.', onlyTrigger: 'tool-pre', hardGate: true },
       { value: 'block', label: '🛡 Block tool result', hint: 'Hard gate (tool-post only): turns every matching tool result into an error with feedback — never coalesced.', onlyTrigger: 'tool-post', hardGate: true },
     ]
-    const ACTION_PRESETS = {
-      guide: { start: 'soft', text: 'soft', injection: 'hard' },
-      steer: { start: 'hard', text: 'soft', injection: 'hard' },
-      stand: { start: 'soft', text: 'soft', injection: 'soft' },
-      compact: { kind: 'compact' },
-      observe: { kind: 'observe' },
-      deny: { kind: 'deny' },
-      ask: { kind: 'ask' },
-      block: { kind: 'block' },
-    }
+    const ACTION_KINDS = new Set(ACTIONS.map((entry) => entry.value))
 
     const TURN_REASONS = [
       ['completed', 'Finished normally'],
@@ -507,14 +498,7 @@ window.__ModuleLoader__.load({
 
     function actionKey(rule) {
       const action = rule?.action
-      if (typeof action === 'string') return Object.hasOwn(ACTION_PRESETS, action) ? action : 'custom'
-      if (!action || typeof action !== 'object') return 'guide'
-      if (action.kind === 'compact' || action.kind === 'observe' || action.kind === 'deny' || action.kind === 'ask' || action.kind === 'block') return action.kind
-      for (const [name, preset] of Object.entries(ACTION_PRESETS)) {
-        if (preset.kind) continue
-        if (preset.start === action.start && preset.text === action.text && preset.injection === action.injection) return name
-      }
-      return 'custom'
+      return typeof action === 'string' && ACTION_KINDS.has(action) ? action : 'guide'
     }
 
     function clone(value) {
@@ -711,7 +695,7 @@ window.__ModuleLoader__.load({
     }
 
     function withAction(rule, value) {
-      return Object.hasOwn(ACTION_PRESETS, value) ? { ...rule, action: value } : rule
+      return ACTION_KINDS.has(value) ? { ...rule, action: value } : rule
     }
 
     function isHardGateActionKey(value) {
@@ -929,12 +913,11 @@ window.__ModuleLoader__.load({
     function Impact({ rule }) {
       const kind = rule?.prepare?.kind ?? 'template'
       const action = actionKey(rule)
-      const standing = action === 'stand' || rule?.action?.injection === 'soft'
-      const wake = action === 'steer' || rule?.action?.start === 'hard'
-      const compacting = action === 'compact' || rule?.action?.kind === 'compact'
-      const observing = action === 'observe' || rule?.action?.kind === 'observe'
-      const gating = action === 'deny' || action === 'ask' || action === 'block'
-        || ['deny', 'ask', 'block'].includes(rule?.action?.kind)
+      const standing = action === 'stand'
+      const wake = action === 'steer'
+      const compacting = action === 'compact'
+      const observing = action === 'observe'
+      const gating = isHardGateActionKey(action)
       const toolPolicy = rule?.prepare?.tools
       const toolsetNote = (kind === 'spawn' || kind === 'fork') && toolPolicy && toolPolicy !== 'inherit'
         ? ` Restricted to ${typeof toolPolicy === 'string' ? toolPolicy : 'custom'} tools via DSH scoped restrict + guard (preserves prefix KV cache).`

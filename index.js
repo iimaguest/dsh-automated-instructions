@@ -217,7 +217,7 @@ export async function apply(ctx, rawConfig) {
         if (!rule) return unknown(op.target)
         if (!rule.enabled || record.skipped) return { kind: 'error', text: 'This rule is disabled or unavailable in this session.' }
         if (isHardGateAction(rule.action)) {
-          return { kind: 'error', text: `${rule.name} is a hard-gate rule (${rule.action.kind}) and only runs synchronously on tool calls.` }
+          return { kind: 'error', text: `${rule.name} is a hard-gate rule (${rule.action}) and only runs synchronously on tool calls.` }
         }
         const occurrence = `manual:${globalThis.crypto.randomUUID()}`
         void host.fire(record, rule, occurrence, { forceSoft: false })
@@ -344,7 +344,7 @@ export async function apply(ctx, rawConfig) {
     // "one message per step" and the entire Prefix KV Cache).
     const live = host.liveAgent(record) ?? agent
     if (!live) return
-    const usesSteer = deliveries.some((item) => item.rule.action.start === 'hard')
+    const usesSteer = deliveries.some((item) => item.rule.action === 'steer')
     const message = host.buildMergedUserMessage(deliveries, usesSteer ? 'steer' : 'inject', false)
     if (usesSteer) live.steer(message)
     else live.inject(message)
@@ -480,13 +480,13 @@ export async function apply(ctx, rawConfig) {
         const outcome = host.settle(record, rule, firing, prepared)
         if (outcome.kind === 'gate') {
           record.lastDelivered.set(rule.id, firing.deliveredStep)
-          if (rule.action.kind === 'deny') {
+          if (rule.action === 'deny') {
             host.status(record, rule, 'denied', { reason: outcome.text.slice(0, 200) })
             host.recordFiring(record, rule, occurrence, `denied ${toolName}: ${outcome.text.slice(0, 200)}`)
             gateDecision = { kind: 'deny', reason: outcome.text, info: { code: 'AUTOMATED_RULE_DENIED' } }
             return 'gate'
           }
-          if (rule.action.kind === 'ask') {
+          if (rule.action === 'ask') {
             host.status(record, rule, 'asked', { reason: outcome.text.slice(0, 200) })
             host.recordFiring(record, rule, occurrence, `asked approval for ${toolName}: ${outcome.text.slice(0, 200)}`)
             gateDecision = { kind: 'ask', reason: outcome.text }
@@ -511,7 +511,7 @@ export async function apply(ctx, rawConfig) {
     for (const snapRule of rulesSnapshot) {
       if (exec?.signal?.aborted) return gateDecision ?? next()
       const rule = host.ruleOf(record, snapRule.id)
-      if (rule?.action?.kind !== 'deny') continue
+      if (rule?.action !== 'deny') continue
       const res = await evaluatePreRule(snapRule)
       if (res === 'abort') return gateDecision ?? next()
       if (res === 'gate') break
@@ -520,7 +520,7 @@ export async function apply(ctx, rawConfig) {
       for (const snapRule of rulesSnapshot) {
         if (exec?.signal?.aborted) return gateDecision ?? next()
         const rule = host.ruleOf(record, snapRule.id)
-        if (rule?.action?.kind !== 'ask') continue
+        if (rule?.action !== 'ask') continue
         const res = await evaluatePreRule(snapRule)
         if (res === 'abort') return gateDecision ?? next()
         if (res === 'gate') break
@@ -529,7 +529,7 @@ export async function apply(ctx, rawConfig) {
     for (const snapRule of rulesSnapshot) {
       if (exec?.signal?.aborted) return gateDecision ?? next()
       const rule = host.ruleOf(record, snapRule.id)
-      if (rule?.action?.kind !== 'observe') continue
+      if (rule?.action !== 'observe') continue
       const res = await evaluatePreRule(snapRule)
       if (res === 'abort') return gateDecision ?? next()
     }
@@ -537,7 +537,7 @@ export async function apply(ctx, rawConfig) {
       for (const snapRule of rulesSnapshot) {
         if (exec?.signal?.aborted) return gateDecision ?? next()
         const rule = host.ruleOf(record, snapRule.id)
-        if (!rule || isHardGateAction(rule.action) || rule.action.kind === 'observe') continue
+        if (!rule || isHardGateAction(rule.action) || rule.action === 'observe') continue
         const res = await evaluatePreRule(snapRule)
         if (res === 'abort') return gateDecision ?? next()
       }
@@ -622,7 +622,7 @@ export async function apply(ctx, rawConfig) {
         if (outcome.kind === 'gate') {
           // Never mask an upstream tool-pre denial with a generic tool-post block;
           // the agent must see why tool-pre refused the call.
-          if (preDenied || rule.action.kind !== 'block') continue
+          if (preDenied || rule.action !== 'block') continue
           record.lastDelivered.set(rule.id, firing.deliveredStep)
           host.status(record, rule, 'blocked', { reason: outcome.text.slice(0, 200) })
           host.recordFiring(record, rule, occurrence, `blocked ${toolName}: ${outcome.text.slice(0, 200)}`)
@@ -778,7 +778,7 @@ export async function apply(ctx, rawConfig) {
       }
       for (const ruleId of [...record.inflight.keys()]) {
         const r = host.ruleOf(record, ruleId)
-        if (r?.action?.kind === 'compact' && r.trigger.kind === 'turn-stop') host.abortInflight(record, ruleId)
+        if (r?.action === 'compact' && r.trigger.kind === 'turn-stop') host.abortInflight(record, ruleId)
       }
     }
   })
