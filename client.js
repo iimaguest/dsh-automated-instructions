@@ -2264,10 +2264,13 @@ window.__ModuleLoader__.load({
         }
 
         // The dock's reads arrive with the slot (the session's useProjection
-        // hook); its writes need the command channel. Cordis refuses an
-        // undeclared service property, so the dock lives in a scope that
-        // declares the channel and mounts only where it exists.
-        ctx.inject(['slots', 'remote', 'remote.commands'], (scope) => {
+        // hook); its writes need the command channel. Cordis 0.4+ uses `:` for
+        // associated service keys (`remote:commands`), while 0.3 used `.`.
+        const reflectProps = ctx.reflect?.props
+        const commandsKey = reflectProps && 'remote.commands' in reflectProps && !('remote:commands' in reflectProps)
+          ? 'remote.commands'
+          : 'remote:commands'
+        ctx.inject(['slots', 'remote', commandsKey], (scope) => {
           const client = makeClient(scope)
           const defaults = configForms && typeof configForms.get === 'function'
             ? configForms.get(SETTINGS_NAMESPACE)

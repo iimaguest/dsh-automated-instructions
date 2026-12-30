@@ -637,19 +637,27 @@ test('silent-tools counts consecutive tool-calling steps without visible text', 
   assert.equal(triggerLabel(rule.trigger), 'After every 3 silent tool steps')
 })
 
-test('compactionThresholdTokens mirrors DSH BasicCompactionEngine and honors modelPolicies', () => {
-  // 200k window, default ratio 0.8 (160k), headroom 65536, reserved 16384 -> min(160000, 118080) = 118080
-  assert.equal(compactionThresholdTokens(200000, {}, {}, 16384), 118080)
-  // 1M window, ratio 0.8 (800k), headroom 65536, reserved 16384 -> min(800000, 918080) = 800000
-  assert.equal(compactionThresholdTokens(1000000, {}, {}, 16384), 800000)
+test('compactionThresholdTokens mirrors DSH BasicCompactionEngine (0.4 and 0.3) and honors modelPolicies', () => {
+  // DSH 0.4 defaults: ratio 0.9, headroom 32768, output cap not deducted.
+  // 200k window -> min(180000, 200000 - 32768) = 167232
+  assert.equal(compactionThresholdTokens(200000, {}, {}, 16384), 167232)
+  // Default DeepSeek 1M window (1,048,576, output cap 256,000) -> floor(min(943718.4, 1015808)) = 943718
+  assert.equal(compactionThresholdTokens(1048576, { retainTail: false, minSummaryTokens: 16384 }, {}, 256000), 943718)
   // Exact provider/model override takes precedence.
   const cfg = {
-    thresholdRatio: 0.8,
-    headroomTokens: 65536,
+    thresholdRatio: 0.9,
+    headroomTokens: 32768,
+    retainTail: false,
     modelPolicies: [{ provider: 'zai', model: 'glm-5.4', thresholdRatio: 0.7, headroomTokens: 32000 }],
   }
   assert.equal(compactionThresholdTokens(200000, cfg, { provider: 'zai', model: 'glm-5.4' }, 8000), 140000)
-  assert.equal(compactionThresholdTokens(50000, {}, {}, 0), 0, 'headroom exceeding window yields 0')
+  assert.equal(compactionThresholdTokens(30000, {}, {}, 0), 0, 'headroom exceeding window yields 0')
+  // DSH 0.3 legacy compaction-basic config (compactionRetries present, no retainTail/minSummaryTokens):
+  // defaults 0.8 / 65536 and deducts reservedCompletionTokens.
+  const legacyCfg = { compactionRetries: 1 }
+  assert.equal(compactionThresholdTokens(200000, legacyCfg, {}, 16384), 118080)
+  assert.equal(compactionThresholdTokens(1000000, legacyCfg, {}, 16384), 800000)
+  assert.equal(compactionThresholdTokens(50000, legacyCfg, {}, 0), 0)
 })
 
 test('pre-compaction fires on rising edge below 100% and re-arms after compaction', () => {
@@ -657,7 +665,7 @@ test('pre-compaction fires on rising edge below 100% and re-arms after compactio
     rules: [{ id: 'prep', trigger: { kind: 'pre-compaction', percent: 90 }, prepare: { kind: 'template', template: 'prep' } }],
   }).rules[0]
   const state = createState()
-  // Threshold = min(200000 * 0.8, 200000 - 65536) = 134464 -> 90% = 121017.6
+  // Threshold = min(200000 * 0.9, 200000 - 32768) = 167232 -> 90% = 150508.8
   applyEvent(state, at(1, 'request/context', { provider: 'p', model: 'm', contextWindow: 200000 }))
   const stepWithPrompt = (seq, tokens) => {
     applyEvent(state, at(seq, 'assistant/message', { turn: 1, step: seq, usage: { inputTokens: tokens } }))
@@ -665,13 +673,13 @@ test('pre-compaction fires on rising edge below 100% and re-arms after compactio
     applyEvent(state, end)
     return dueOccurrence(state, rule, end)
   }
-  assert.equal(stepWithPrompt(2, 110000), null, 'below 90%')
-  assert.equal(stepWithPrompt(4, 122000), 'pre-compaction:0:90:2', 'crosses 90% rising edge')
-  assert.equal(stepWithPrompt(6, 128000), null, 'already above 90%, does not spam')
+  assert.equal(stepWithPrompt(2, 140000), null, 'below 90%')
+  assert.equal(stepWithPrompt(4, 152000), 'pre-compaction:0:90:2', 'crosses 90% rising edge')
+  assert.equal(stepWithPrompt(6, 158000), null, 'already above 90%, does not spam')
   // Jumping straight to >= 100% when auto-compaction is on does not fire stale pre-compaction notice.
   const jumpState = createState()
   applyEvent(jumpState, at(1, 'request/context', { contextWindow: 200000 }))
-  applyEvent(jumpState, at(2, 'assistant/message', { turn: 1, step: 1, usage: { inputTokens: 140000 } }))
+  applyEvent(jumpState, at(2, 'assistant/message', { turn: 1, step: 1, usage: { inputTokens: 170000 } }))
   const jumpEnd = at(3, 'step/end', { turn: 1, step: 1 })
   applyEvent(jumpState, jumpEnd)
   assert.equal(dueOccurrence(jumpState, rule, jumpEnd), null)
@@ -679,7 +687,7 @@ test('pre-compaction fires on rising edge below 100% and re-arms after compactio
   applyEvent(state, at(8, 'compaction/start', { compactionId: 'c1' }))
   applyEvent(state, at(9, 'compaction/summary', { compactionId: 'c1', summary: [{ type: 'text', text: 's' }] }))
   applyEvent(state, at(10, 'compaction/end', { compactionId: 'c1' }))
-  assert.equal(stepWithPrompt(11, 125000), 'pre-compaction:1:90:4')
+  assert.equal(stepWithPrompt(11, 155000), 'pre-compaction:1:90:4')
   assert.equal(triggerLabel(rule.trigger), 'At 90% of the compaction threshold')
 })
 
@@ -728,7 +736,7 @@ test('turn-stop gates on completed stop turn, minPercent of compaction threshold
   assert.throws(() => normalizeRule({ id: 'bad4', trigger: { kind: 'turn-stop', minPercent: 100 }, prepare: { kind: 'template', template: 'x' } }))
 
   const state = createState()
-  // Context 200k -> default threshold 134464 -> 60% = 80678.4
+  // Context 200k -> default threshold 167232 -> 60% = 100339.2
   applyEvent(state, at(1, 'request/context', { contextWindow: 200000 }))
   let seq = 2
   const runTurn = (turn, steps, promptTokens, finishKind = 'stop', turnReason = { kind: 'completed' }) => {
@@ -747,17 +755,17 @@ test('turn-stop gates on completed stop turn, minPercent of compaction threshold
     return dueOccurrence(state, rule, end)
   }
 
-  assert.equal(runTurn(1, 2, 90000), null, 'fewer than minSteps')
-  assert.equal(runTurn(2, 2, 70000), null, 'below 60% threshold')
-  assert.equal(runTurn(3, 1, 90000, 'max-tokens'), null, 'non-stop assistant finish')
-  assert.equal(runTurn(4, 1, 90000, 'stop', { kind: 'aborted' }), null, 'aborted turn')
-  assert.equal(runTurn(5, 1, 90000, 'stop', { kind: 'completed' }), 'turn-stop:5', 'meets all gates')
+  assert.equal(runTurn(1, 2, 105000), null, 'fewer than minSteps')
+  assert.equal(runTurn(2, 2, 90000), null, 'below 60% threshold')
+  assert.equal(runTurn(3, 1, 105000, 'max-tokens'), null, 'non-stop assistant finish')
+  assert.equal(runTurn(4, 1, 105000, 'stop', { kind: 'aborted' }), null, 'aborted turn')
+  assert.equal(runTurn(5, 1, 105000, 'stop', { kind: 'completed' }), 'turn-stop:5', 'meets all gates')
   // After compaction, step counter resets so fewer than 3 new steps does not fire.
   applyEvent(state, at(seq++, 'compaction/start', { compactionId: 'c1' }))
   applyEvent(state, at(seq++, 'compaction/summary', { compactionId: 'c1', summary: [{ type: 'text', text: 's' }] }))
   applyEvent(state, at(seq++, 'compaction/end', { compactionId: 'c1' }))
-  assert.equal(runTurn(6, 2, 90000), null, 'only 2 steps since compaction')
-  assert.equal(runTurn(7, 1, 90000), 'turn-stop:7', '3 steps since compaction')
+  assert.equal(runTurn(6, 2, 105000), null, 'only 2 steps since compaction')
+  assert.equal(runTurn(7, 1, 105000), 'turn-stop:7', '3 steps since compaction')
   assert.equal(triggerLabel(rule.trigger), 'After a stop turn (≥60% threshold, ≥3 steps)')
 })
 
@@ -874,20 +882,18 @@ test('prepare.tools normalizes toolsets for spawn/fork and resolves safe DSH res
   assert.throws(() => normalizePrepareTools('bogus'))
 
   assert.equal(isToolAllowed('none', 'read'), false)
-  assert.equal(isToolAllowed('none', 'structured_output'), true)
   assert.equal(isToolAllowed('readonly', 'read'), true)
   assert.equal(isToolAllowed('readonly', 'bash'), false)
-  assert.equal(isToolAllowed('readonly', 'structured_output'), true)
   assert.equal(isToolAllowed({ allow: ['read', 'grep'], deny: ['grep'] }, 'read'), true)
   assert.equal(isToolAllowed({ allow: ['read', 'grep'], deny: ['grep'] }, 'grep'), false)
 
-  // resolveToolRestriction intersects allow with inherited tools and skips run_code & structured_output.
+  // resolveToolRestriction intersects allow with inherited tools and skips run_code.
   assert.deepEqual(
-    resolveToolRestriction('readonly', ['read', 'bash', 'edit', 'run_code', 'structured_output']),
+    resolveToolRestriction('readonly', ['read', 'bash', 'edit', 'run_code']),
     { allow: ['read'] },
   )
   assert.deepEqual(
-    resolveToolRestriction('none', ['read', 'bash', 'run_code', 'structured_output']),
+    resolveToolRestriction('none', ['read', 'bash', 'run_code']),
     { deny: ['read', 'bash'] },
   )
   assert.deepEqual(

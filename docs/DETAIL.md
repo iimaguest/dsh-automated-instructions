@@ -180,10 +180,13 @@ Notes:
 - `compaction` requires `compaction/summary` for the same id **and** a
   `compaction/end` with no error. A prune does not satisfy it.
 - `pre-compaction` mirrors DSH `dsh-compaction-basic`'s `resolveCompactSpec`
-  threshold calculation (`Math.floor(Math.min(contextWindow * thresholdRatio, contextWindow - reservedCompletionTokens - headroomTokens))`)
-  against `tokenMeter.measure()` (falling back to reported `promptTokens`),
-  firing on a rising edge and re-arming after compaction or if context drops
-  below `percent`%.
+  threshold calculation — on DSH 0.4+,
+  `Math.floor(Math.min(contextWindow * thresholdRatio, contextWindow - headroomTokens))`
+  (defaults `0.9` / `32768`, without deducting the request output cap), and on
+  DSH 0.3 (detected via `compactionRetries`), deducting `reservedCompletionTokens`
+  with defaults `0.8` / `65536` — against `tokenMeter.measure()` (falling back
+  to reported `promptTokens`), firing on a rising edge and re-arming after
+  compaction or if context drops below `percent`%.
 - `post-compaction` fires once per clean compaction on the `afterSteps`-th
   `step/end` after `compaction/end`, provided elapsed time since the last
   pre-compaction LLM call is within `maxAgeMinutes`.
@@ -296,9 +299,10 @@ stream is never delivered as a completed review.
 ### `detached`
 
 A fresh review call with a single user message. On DSH 0.4+, uses the bound
-auxiliary-model slot (`@deepseek-ai/dsh-auxiliary-model`) when available;
-otherwise uses the session's current model selection via `llm.stream`. Use it
-when the check needs no conversation context.
+auxiliary-model slot (`@deepseek-ai/dsh-auxiliary-model`, wired via
+`dsh-automated-instructions/auxiliary-slot` so the bundle stays zero-dependency)
+when available; otherwise uses the session's current model selection via
+`llm.stream`. Use it when the check needs no conversation context.
 
 ### `pre-compaction`
 
@@ -347,13 +351,12 @@ prepare:
 Calls `subagents.startActivation` with `delivery: 'caller'`. The reviewer takes
 one of DSH's active-subagent slots; when none is free it cannot start, and the
 rule fails open. A fork seeds from the source session; a spawn starts empty.
-The activation result is read from the output blocks (or `structured.text` if
-present). Both `spawn` and `fork` also accept an optional
-`tools` policy (`'inherit' | 'none' | 'readonly' | { allow?, deny? }`), enforced
-via DSH's scoped `ctx.tools.restrict()` + monotonic `ctx.tools.guard()` on the
-child's scope (always permitting `structured_output`); DSH preserves baseline
-tool declarations via `toolHistory` and appends developer updates, keeping
-Prefix KV Cache intact on forked children.
+The activation result is read from the child's final output blocks. Both
+`spawn` and `fork` also accept an optional `tools` policy
+(`'inherit' | 'none' | 'readonly' | { allow?, deny? }`), enforced via DSH's
+scoped `ctx.tools.restrict()` + monotonic `ctx.tools.guard()` on the child's
+scope; DSH preserves baseline tool declarations via `toolHistory` and appends
+developer updates, keeping Prefix KV Cache intact on forked children.
 
 ### The output contract
 
@@ -581,10 +584,10 @@ Reads and writes take different roads:
 - **Writes** go through the Host command service (`remote.commands.execute`,
   stock DSH): `/automated disable|enable|run|remove|add|edit|reset`. The client
   declares the channel in a Cordis fork —
-  `ctx.inject(['slots', 'remote', 'remote.commands'], (scope) => { … })` —
-  because Cordis refuses access to an undeclared service property
-  (`cannot get property "remote.commands" without inject`). On a page without
-  the channel the fork never runs, so the dock is simply not mounted.
+  `ctx.inject(['slots', 'remote', 'remote:commands'], (scope) => { … })` on
+  DSH 0.4+ (falling back to `'remote.commands'` on DSH 0.3) — because Cordis
+  refuses access to an undeclared service property. On a page without the
+  channel the fork never runs, so the dock is simply not mounted.
 
 The bar's root carries `anchor-name`; opening it renders the panel through
 `require('react-dom').createPortal` onto `document.body` as
@@ -806,6 +809,7 @@ for the browser client (`plugins.row.config` for Settings and
 
 ```text
 index.js           effect layer: lifecycle, live seams, settings tool, command
+auxiliary-slot.js  zero-dependency wrapper for DSH 0.4+ auxiliary-model slot (no-op on 0.3)
 lib/host/*.js      host runtime modules (config, records, prepare, deliver, review, spill, firing-log, text, dsh)
 lib/core.js        pure: validation, fold, decisions, session-state fold, triggers, reminder renderer, coalescing
 lib/projection.js  the automatedInstructions projection definition (zod passed in)

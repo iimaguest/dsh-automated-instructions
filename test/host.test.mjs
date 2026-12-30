@@ -153,7 +153,7 @@ test('compaction reviewer compares the summary with user and tool evidence', asy
   let prompt
   h.ctx.get = key => key === 'subagents' ? { async startActivation(options) {
     prompt = options.prompt[0].text
-    return {result:{stopReason:'completed',structured:{text:'NONE'}},dispose(){}}
+    return {result:{stopReason:'completed',output:[{type:'text',text:'NONE'}]},dispose(){}}
   } } : get(key)
   await apply(h.ctx,baseConfig([{...defaultRules()[1],enabled:true}]))
   h.emit('agent/created',{agent:h.agent}); await settle()
@@ -1483,7 +1483,7 @@ test('fork and spawn preparers apply scoped tools.restrict and guard via reserve
             session: { id: options.childId, header: { origin: 'subagent', delegationDepth: 1 }, readEvents: async () => [] },
             ctx: {
               tools: {
-                getAll: () => [{ name: 'read' }, { name: 'grep' }, { name: 'bash' }, { name: 'write' }, { name: 'run_code' }, { name: 'structured_output' }],
+                getAll: () => [{ name: 'read' }, { name: 'grep' }, { name: 'bash' }, { name: 'write' }, { name: 'run_code' }],
                 restrict(filter) {
                   restricted.push(filter)
                   return () => { disposedCount += 1 }
@@ -1496,14 +1496,13 @@ test('fork and spawn preparers apply scoped tools.restrict and guard via reserve
             },
           }
           h.emit('agent/created', { agent: childAgent })
-          // Verify guard blocks write/bash/run_code and permits read/grep/structured_output.
+          // Verify guard blocks write/bash/run_code and permits read/grep.
           assert.equal(guards.length, 1)
           assert.equal(guards[0]({ name: 'read' }), undefined)
-          assert.equal(guards[0]({ name: 'structured_output' }), undefined)
           assert.equal(guards[0]({ name: 'bash' })?.info?.code, 'AUTOMATED_TOOLSET_DENIED')
           assert.equal(guards[0]({ name: 'write' })?.info?.code, 'AUTOMATED_TOOLSET_DENIED')
           return {
-            result: Promise.resolve({ stopReason: 'completed', structured: { text: 'TEXT: Verified against disk.' } }),
+            result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'TEXT: Verified against disk.' }] }),
             dispose() { h.emit('agent/disposed', { agent: childAgent }) },
           }
         },
@@ -1525,7 +1524,7 @@ test('fork and spawn preparers apply scoped tools.restrict and guard via reserve
   await settle()
 
   assert.equal(capturedOptions.provider, 'fork')
-  assert.deepEqual(restricted, [{ allow: ['read', 'grep'] }], 'restrict intersects readonly with inherited tools and skips run_code/structured_output')
+  assert.deepEqual(restricted, [{ allow: ['read', 'grep'] }], 'restrict intersects readonly with inherited tools and skips run_code')
   assert.equal(disposedCount, 2, 'restrict and guard disposers cleaned up after activation finishes')
   assert.equal(h.calls.length, 1)
   assert.match(h.calls[0].message.content[0].text, /Verified against disk\./)
@@ -2309,7 +2308,7 @@ test('subagent policy fails closed when tools APIs are unavailable and blocks in
           assert.equal(preBlocked.kind, 'deny')
           assert.equal(preBlocked.info?.code, 'AUTOMATED_TOOLSET_DENIED')
           return {
-            result: Promise.resolve({ stopReason: 'completed', structured: { text: 'TEXT: ok' } }),
+            result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'TEXT: ok' }] }),
             dispose() { h.emit('agent/disposed', { agent: childRef }) },
           }
         },
@@ -2344,7 +2343,7 @@ test('subagent policy fails closed when tools APIs are unavailable and blocks in
           hFail.emit('agent/created', { agent: child })
           abortedInChild = options.signal.aborted
           return {
-            result: Promise.resolve({ stopReason: 'completed', structured: { text: 'TEXT: should not deliver' } }),
+            result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'TEXT: should not deliver' }] }),
             dispose() { hFail.emit('agent/disposed', { agent: child }) },
           }
         },
@@ -2981,7 +2980,7 @@ test('hook, lifecycle & subagent fixes: pre-execute abort preserves deny/ask, sa
     const get = h.ctx.get
     const warnings = []
     h.ctx.logger = () => ({ debug() {}, info() {}, warn(m) { warnings.push(m) }, error() {} })
-    const subagents = { startActivation: async () => ({ result: Promise.resolve({ stopReason: 'completed', structured: { text: 'NONE' } }), dispose() {} }) }
+    const subagents = { startActivation: async () => ({ result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'NONE' }] }), dispose() {} }) }
     h.ctx.get = (key) => (key === 'subagents' ? subagents : get(key))
     await apply(h.ctx, baseConfig([
       { id: 'ext-sub', name: 'ExtSub', enabled: true, trigger: { kind: 'manual' }, prepare: { kind: 'spawn', tools: 'none', prompt: 'ext' }, action: 'observe', coalesce: { everySteps: 1 } },
@@ -3050,7 +3049,7 @@ test('a gate that asks a subagent holds inside a subagent, and its reviewer neve
     const reviewer = spawn(options.childId, options.parent.session.id)
     const helper = spawn(`${options.childId}-helper`, options.childId)
     for (const agent of [reviewer, helper]) inReview.push((await bash(agent, 'git push')).kind, (await bash(agent, 'rm -rf build')).kind)
-    return { result: Promise.resolve({ stopReason: 'completed', structured: { text: 'TEXT: tests fail' } }), dispose: async () => {} }
+    return { result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'TEXT: tests fail' }] }), dispose: async () => {} }
   } }
   h.ctx.get = (name) => (name === 'subagents' ? subagents : get(name))
   await apply(h.ctx, baseConfig([
@@ -3434,7 +3433,7 @@ test('Fresh Eyes hands a new subagent the request and the saved files, not the a
   const h = harness()
   const started = []
   const get = h.ctx.get
-  const subagents = { startActivation: async (options) => { started.push(options); return { result: Promise.resolve({ stopReason: 'completed', structured: { text: 'TEXT: npm test fails in a.test.js' } }), dispose: async () => {} } } }
+  const subagents = { startActivation: async (options) => { started.push(options); return { result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'TEXT: npm test fails in a.test.js' }] }), dispose: async () => {} } } }
   h.ctx.get = (name) => (name === 'subagents' ? subagents : get(name))
   await apply(h.ctx, baseConfig(packRules('fresh-eyes')))
   await settle()
@@ -3538,4 +3537,12 @@ test('0.5.0 bug fixes: reused callId still denies, max-tokens wakes, model switc
   await h3.emitTurnStopping({ agent: h3.agent, turn: 1 })
   assert.equal(spawnRuns, 1, 'Fresh Eyes runs once the turn actually tries to close')
   assert.match(h3.calls[1].message.content[0].text, /gap found/)
+})
+
+test('auxiliary-slot wrapper degrades to a harmless no-op outside DSH 0.4', async () => {
+  const slot = await import('../auxiliary-slot.js')
+  assert.equal(slot.name, 'auxiliary-model-slot')
+  assert.deepEqual(slot.inject, [])
+  assert.equal(typeof slot.apply, 'function')
+  assert.doesNotThrow(() => slot.apply({}, {}))
 })

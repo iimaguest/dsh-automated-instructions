@@ -285,10 +285,13 @@ function mount(remote, settings) {
     },
     // Cordis fork: the callback runs only where every declared service exists.
     inject(deps, callback) {
-      const missing = deps.some((dep) => dep.split('.').reduce((value, key) => value?.[key], ctx) === undefined)
+      settings.injectedDeps ??= []
+      settings.injectedDeps.push(deps)
+      const missing = deps.some((dep) => dep.split(/[:.]/).reduce((value, key) => value?.[key], ctx) === undefined)
       if (!missing) callback(ctx)
       return { dispose() {} }
     },
+    ...(settings.reflect ? { reflect: settings.reflect } : {}),
     slots: {
       inject(name, fn) { return fn() },
       register(definition, value) {
@@ -488,8 +491,20 @@ test('without the command channel the dock is not registered at all', async () =
   effects = []
   const settings = settingsHarness()
   const component = mount(undefined, settings)
-  assert.equal(component, null, 'no dock without remote.commands')
+  assert.equal(component, null, 'no dock without remote:commands')
   assert.equal(settings.registered.length, 1, 'the settings page does not need the channel')
+})
+
+test('dock injects remote:commands on DSH 0.4+ and falls back to remote.commands on DSH 0.3', () => {
+  const s04 = settingsHarness()
+  s04.reflect = { props: { 'remote:commands': true } }
+  assert.ok(mount(commandRemote([]), s04), 'dock mounts on DSH 0.4+')
+  assert.deepEqual(s04.injectedDeps, [['slots', 'remote', 'remote:commands']])
+
+  const s03 = settingsHarness()
+  s03.reflect = { props: { 'remote.commands': true } }
+  assert.ok(mount(commandRemote([]), s03), 'dock mounts on DSH 0.3')
+  assert.deepEqual(s03.injectedDeps, [['slots', 'remote', 'remote.commands']])
 })
 test('adding a rule from the dock sends a finished rule, never typed JSON', async () => {
   states = []

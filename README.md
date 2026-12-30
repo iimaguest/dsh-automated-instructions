@@ -23,7 +23,7 @@ own log. Switching a rule off from the dock records one readable line
 else; that line is what the rule list is rebuilt from after a restart or a
 fork.
 
-**0.6.0 · DSH ^0.3.0-rc.1 || ^0.4.0-alpha.1** — [Pack catalog, costs and quick start](docs/START.md).
+**0.6.1 · DSH ^0.3.0-rc.1 || ^0.4.0-alpha.1** — [Pack catalog, costs and quick start](docs/START.md).
 Open Plugins → Automated instructions, then click its entry under Components. Choose a pack,
 Add to draft, review Default rules, then Save. Ask the agent to list the packs
 or call `automated_settings` with `packs`, `apply_pack` or `remove_pack`.
@@ -38,9 +38,9 @@ One package, three hosts, each getting the part it can show:
 
 | Host | What loads | Verified against |
 | --- | --- | --- |
-| `dsh web` | host and web client | shared client tests, not a separate live web launch |
-| `dsh headless` | host only | 0.3.0-rc.4 live headless passes verifying tool execution, prefix review, observe, turn-stopping, tool-pre/post, readonly fork, and Prefix KV Cache preservation |
-| DeepSeek Harness Desktop | profile tool, configuration and composer | 0.3.0-rc.4; reopen the app if the client disappears during hot reload |
+| `dsh web` | host, auxiliary-model slot, and web client | 0.4.0-rc.2 live web launch (1200×1000 & 900×640): zero boot/console errors, Plugins → Detached checks model slot, SettingsPage, composer dock via `remote:commands`, toggle/add/reset/reload persistence |
+| `dsh headless` | host only | 0.3.0-rc.4 & 0.4.0-rc.2 live headless passes verifying tool execution, prefix review, observe, turn-stopping, tool-pre/post, readonly fork, and Prefix KV Cache preservation |
+| DeepSeek Harness Desktop | profile tool, configuration, auxiliary-model slot (0.4+), and composer | 0.3.0-rc.4 & 0.4.0-rc.2; reopen the app if the client disappears during hot reload |
 
 Check `dsh --version` separately; the shell may not point to the app's runtime.
 
@@ -468,6 +468,7 @@ The plugin never writes to stdout, which headless owns. Diagnostics go through
 | path | role |
 | --- | --- |
 | `index.js` | Host plugin entry: lifecycle, live seams, settings tool, command |
+| `auxiliary-slot.js` | Zero-dependency wrapper for DSH 0.4+ detached-check auxiliary-model preference row (no-op on 0.3) |
 | `lib/host/*.js` | Host runtime modules (`config`, `records`, `prepare`, `deliver`, `review`, `spill`, `firing-log`, `text`, `dsh`) |
 | `lib/core.js` | dependency-free fold, decisions, triggers, reminder renderer, coalescing |
 | `lib/conversation.js` | full and active-surface conversation view renderers |
