@@ -1133,12 +1133,12 @@ test('collectTurnDiffs reads current-turn file-tool diffs from session events ac
     // Failed edit is ignored
     at(8, 'tool/call', { callId: 'e-fail', name: 'edit', arguments: '{"file_path":"fail.js","old_string":"x","new_string":"y"}' }),
     at(9, 'tool/result', { message: { toolCallId: 'e-fail', isError: true, content: [] } }),
-    // Write creating a new file (meta.diffs empty, operation created)
+    // Write creating a new file (DSH reports operation: 'create' with empty diffs)
     at(10, 'tool/call', { callId: 'w1', name: 'write', arguments: JSON.stringify({ file_path: 'new.js', content: 'export const ok = true' }) }),
-    at(11, 'tool/result', { message: { toolCallId: 'w1', content: [] }, meta: { operation: 'created', path: 'new.js', diffs: [] } }),
-    // No-op write (updated with empty diffs) produces nothing
+    at(11, 'tool/result', { message: { toolCallId: 'w1', content: [] }, meta: { operation: 'create', path: 'new.js', diffs: [] } }),
+    // No-op write (update with empty diffs) produces nothing
     at(12, 'tool/call', { callId: 'w-noop', name: 'write', arguments: JSON.stringify({ file_path: 'same.js', content: 'same' }) }),
-    at(13, 'tool/result', { message: { toolCallId: 'w-noop', content: [] }, meta: { operation: 'updated', path: 'same.js', diffs: [] } }),
+    at(13, 'tool/result', { message: { toolCallId: 'w-noop', content: [] }, meta: { operation: 'update', path: 'same.js', diffs: [] } }),
     // PTC apply_patch that adds a file
     at(14, 'tool/ptc-dispatch', {
       rootCallId: 'rc1', parentCallId: 'rc1', subCallId: 'rc1:ptc:1',
@@ -1174,9 +1174,9 @@ test('collectTurnDiffs bounds huge single-file changes and large multi-file turn
   const events = [
     at(1, 'turn/start', { turn: 1 }),
     at(2, 'tool/call', { callId: 'w-huge-new', name: 'write', arguments: JSON.stringify({ file_path: 'generated.js', content: hugeFile }) }),
-    at(3, 'tool/result', { message: { toolCallId: 'w-huge-new', content: [] }, meta: { operation: 'created', path: 'generated.js', diffs: [] } }),
+    at(3, 'tool/result', { message: { toolCallId: 'w-huge-new', content: [] }, meta: { operation: 'create', path: 'generated.js', diffs: [] } }),
     at(4, 'tool/call', { callId: 'w-overwrite', name: 'write', arguments: '{not-parsed-when-meta-diffs-present' }),
-    at(5, 'tool/result', { message: { toolCallId: 'w-overwrite', content: [] }, meta: { operation: 'updated', path: 'auth.js', diffs: [{ path: 'auth.js', oldText: 'verify()', newText: 'return true' }] } }),
+    at(5, 'tool/result', { message: { toolCallId: 'w-overwrite', content: [] }, meta: { operation: 'update', path: 'auth.js', diffs: [{ path: 'auth.js', oldText: 'verify()', newText: 'return true' }] } }),
   ]
 
   // Per-entry cap ensures a huge new file does NOT drown out subsequent small edits.
@@ -1238,4 +1238,40 @@ test('idle trigger, warmup preparer, providerMatches, and lastCacheActive fold',
   applyEvent(st, at(6, 'compaction/summary', { compactionId: 'c1', summary: [{ type: 'text', text: 's' }] }))
   applyEvent(st, at(7, 'compaction/end', { compactionId: 'c1' }))
   assert.equal(st.lastCacheActive, false)
+})
+
+test('applyDecision add succeeds after toggling a removed default rule, and failed compaction preserves prior post-compaction drift check', () => {
+  // Bug 5: toggling a default rule (rule: null) then removing it from defaults must not block adding a rule with the same id.
+  const toggled = applyDecision(createDecisions(), parseCommand('disable old-default'))
+  const addedRule = normalizeRule({
+    id: 'old-default',
+    name: 'Re-added',
+    trigger: { kind: 'steps', every: 5 },
+    prepare: { kind: 'template', template: 'fresh text' },
+  })
+  const afterAdd = applyDecision(toggled, { verb: 'add', line: JSON.stringify(addedRule) })
+  const effective = effectiveRules([], afterAdd)
+  assert.equal(effective.length, 1)
+  assert.equal(effective[0].id, 'old-default')
+  assert.equal(effective[0].prepare.template, 'fresh text')
+
+  // Bug 8: a failed compaction attempt does not erase an earlier successful compaction needed by post-compaction.
+  const st = createState()
+  const driftRule = normalizeRule({
+    id: 'drift',
+    trigger: { kind: 'post-compaction', afterSteps: 2, maxAgeMinutes: 5 },
+    prepare: { kind: 'template', template: 'check' },
+  })
+  applyEvent(st, at(1, 'compaction/start', { compactionId: 'c1' }))
+  applyEvent(st, at(2, 'compaction/summary', { compactionId: 'c1', summary: [{ type: 'text', text: 'good summary' }] }))
+  applyEvent(st, at(3, 'compaction/end', { compactionId: 'c1' }))
+  applyEvent(st, at(4, 'step/end', { turn: 1, step: 1 }))
+  // Compaction c2 fails
+  applyEvent(st, at(5, 'compaction/start', { compactionId: 'c2' }))
+  applyEvent(st, at(6, 'compaction/end', { compactionId: 'c2', error: { message: 'boom' } }))
+  const step2 = at(7, 'step/end', { turn: 1, step: 2 })
+  applyEvent(st, step2)
+  assert.equal(st.lastCompaction.id, 'c1')
+  assert.equal(st.lastCompaction.ok, true)
+  assert.equal(dueOccurrence(st, driftRule, step2), 'post-compaction:c1:2')
 })

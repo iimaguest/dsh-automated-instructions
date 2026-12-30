@@ -372,6 +372,40 @@ export async function apply(ctx, rawConfig) {
     try { return JSON.stringify(raw) } catch { return String(raw) }
   }
 
+  function collectRawStrings(value, out, depth = 0) {
+    if (value == null || depth > 8) return
+    if (typeof value === 'string') {
+      out.push(value)
+      return
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) collectRawStrings(item, out, depth + 1)
+      return
+    }
+    if (typeof value === 'object') {
+      for (const item of Object.values(value)) collectRawStrings(item, out, depth + 1)
+    }
+  }
+
+  function safeToolRawArgsText(exec) {
+    const raw = exec?.args !== undefined ? exec.args : exec?.arguments
+    if (raw === undefined) return ''
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object') {
+          const parts = []
+          collectRawStrings(parsed, parts)
+          return parts.join('\n')
+        }
+      } catch { /* raw text */ }
+      return raw
+    }
+    const parts = []
+    collectRawStrings(raw, parts)
+    return parts.join('\n')
+  }
+
   function safeToolValueText(result) {
     if (!result || result.value === undefined) return ''
     try { return typeof result.value === 'string' ? result.value : JSON.stringify(result.value) } catch { return String(result.value) }
@@ -398,7 +432,7 @@ export async function apply(ctx, rawConfig) {
     return parts.join('\n')
   }
 
-  function matchesToolTriggerLazy(trigger, toolName, getArgsLower, isError, getOutputLower, getValueLower) {
+  function matchesToolTriggerLazy(trigger, toolName, getArgsLower, isError, getOutputLower, getValueLower, getRawArgsLower) {
     if (trigger.name && trigger.name !== toolName) return false
     if (trigger.kind === 'tool-post' && trigger.onlyErrors === true && !isError) {
       return false
@@ -407,6 +441,7 @@ export async function apply(ctx, rawConfig) {
       const needle = trigger.match.toLowerCase()
       const argsLower = getArgsLower()
       if (argsLower.includes(needle)) return true
+      if (typeof getRawArgsLower === 'function' && getRawArgsLower().includes(needle)) return true
       if (trigger.kind === 'tool-post') {
         if (getOutputLower().includes(needle)) return true
         if (typeof getValueLower === 'function' && getValueLower().includes(needle)) return true
@@ -437,16 +472,18 @@ export async function apply(ctx, rawConfig) {
     let callId
     let argsText
     let argsLower
+    let rawArgsLower
     const getCallId = () => (callId ??= String(exec?.callId ?? globalThis.crypto.randomUUID()))
     const getArgsText = () => (argsText ??= safeToolArgsText(exec))
     const getArgsLower = () => (argsLower ??= getArgsText().toLowerCase())
+    const getRawArgsLower = () => (rawArgsLower ??= safeToolRawArgsText(exec).toLowerCase())
     const rulesSnapshot = [...record.rules]
     let gateDecision = null
 
     async function evaluatePreRule(snapRule) {
       const rule = host.ruleOf(record, snapRule.id)
       if (!rule || !rule.enabled || rule.trigger.kind !== 'tool-pre') return 'skip'
-      if (!matchesToolTriggerLazy(rule.trigger, toolName, getArgsLower, false, () => '')) return 'skip'
+      if (!matchesToolTriggerLazy(rule.trigger, toolName, getArgsLower, false, () => '', undefined, getRawArgsLower)) return 'skip'
       const isGate = isHardGateAction(rule.action)
       const generatedStep = record.state.steps
       if (!isGate) {
@@ -542,6 +579,11 @@ export async function apply(ctx, rawConfig) {
         if (res === 'abort') return gateDecision ?? next()
       }
     }
+    if (gateDecision?.kind === 'ask') {
+      const downstream = await next()
+      if (downstream?.kind === 'deny' || downstream?.kind === 'cancel') return downstream
+      return gateDecision
+    }
     return gateDecision ?? next()
   }
 
@@ -566,16 +608,21 @@ export async function apply(ctx, rawConfig) {
     const errorCode = result?.error?.info?.code
     const preDenied = errorCode === 'AUTOMATED_RULE_DENIED'
       || errorCode === 'APPROVAL_UNAVAILABLE'
+      || errorCode === 'APPROVAL_REJECTED'
+      || errorCode === 'APPROVAL_CANCELLED'
       || errorCode === 'AUTOMATED_TOOLSET_DENIED'
+      || result?.error?.info?.name === 'ApprovalError'
     let callId
     let argsText
     let argsLower
+    let rawArgsLower
     let outputText
     let outputLower
     let valueLower
     const getCallId = () => (callId ??= String(exec?.callId ?? globalThis.crypto.randomUUID()))
     const getArgsText = () => (argsText ??= safeToolArgsText(exec))
     const getArgsLower = () => (argsLower ??= getArgsText().toLowerCase())
+    const getRawArgsLower = () => (rawArgsLower ??= safeToolRawArgsText(exec).toLowerCase())
     const getOutputText = () => (outputText ??= safeToolOutputText(result))
     const getOutputLower = () => (outputLower ??= getOutputText().toLowerCase())
     const getValueLower = () => (valueLower ??= safeToolValueText(result).toLowerCase())
@@ -587,7 +634,7 @@ export async function apply(ctx, rawConfig) {
       if (exec?.signal?.aborted) break
       const rule = host.ruleOf(record, snapRule.id)
       if (!rule || !rule.enabled || rule.trigger.kind !== 'tool-post') continue
-      if (!matchesToolTriggerLazy(rule.trigger, toolName, getArgsLower, isError, getOutputLower, getValueLower)) continue
+      if (!matchesToolTriggerLazy(rule.trigger, toolName, getArgsLower, isError, getOutputLower, getValueLower, getRawArgsLower)) continue
       const isGate = isHardGateAction(rule.action)
       const generatedStep = record.state.steps
       if (!isGate) {
@@ -735,9 +782,15 @@ export async function apply(ctx, rawConfig) {
   })
 
   ctx.on('tools/pre-execute', async (exec, next) => {
+    let nextCalled = false
+    const callNext = () => {
+      nextCalled = true
+      return next()
+    }
     try {
-      return await onToolPreExecute(exec, next)
+      return await onToolPreExecute(exec, callNext)
     } catch (error) {
+      if (nextCalled) throw error
       log.warn(`tools/pre-execute handling failed (fail-open): ${String(error)}`)
       return next()
     }
@@ -745,9 +798,15 @@ export async function apply(ctx, rawConfig) {
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
     if (exec && typeof exec === 'object') returnedContent.set(exec, result?.content)
+    let nextCalled = false
+    const callNext = () => {
+      nextCalled = true
+      return next()
+    }
     try {
-      return await onToolPostExecute(exec, result, next)
+      return await onToolPostExecute(exec, result, callNext)
     } catch (error) {
+      if (nextCalled) throw error
       log.warn(`tools/post-execute handling failed (fail-open): ${String(error)}`)
       return next()
     }

@@ -3588,7 +3588,7 @@ test('{{changedDiffs}} derives diffs purely from this session\'s current turn wi
   h.append('tool/call', { name: 'write', callId: 'huge-new', arguments: JSON.stringify({ file_path: '/repo/generated.js', content: hugeAfter }) })
   h.append('tool/result', {
     message: { toolCallId: 'huge-new', content: [] },
-    meta: { operation: 'created', path: '/repo/generated.js', diffs: [] },
+    meta: { operation: 'create', path: '/repo/generated.js', diffs: [] },
   })
   const mediumChunk = 'export const value = "0123456789abcdef";\n'.repeat(90)
   for (let i = 0; i < 16; i++) {
@@ -3664,7 +3664,7 @@ test('Diff-Only Sabotage Auditor runs detached on turn-stopping after edits usin
   verdict = 'intervene'
   h.append('turn/start', { turn: 2 })
   h.append('tool/call', { name: 'write', callId: 'w2', arguments: JSON.stringify({ file_path: '/repo/new.js', content: 'export const x = 1\n' }) })
-  h.append('tool/result', { message: { toolCallId: 'w2', content: [] }, meta: { operation: 'created', path: '/repo/new.js', diffs: [] } })
+  h.append('tool/result', { message: { toolCallId: 'w2', content: [] }, meta: { operation: 'create', path: '/repo/new.js', diffs: [] } })
   h.append('assistant/message', { message: { content: [{ type: 'text', text: 'Done.' }] }, finishReason: { kind: 'stop' } })
   await h.emitTurnStopping({ agent: h.agent, turn: 2 })
   assert.equal(seenPrompts.length, 2)
@@ -3856,6 +3856,172 @@ test('Cache Keep-Warm sends bounded exact-prefix pings while idle, self-verifies
     tickFn()
     await settle()
     assert.equal(warmupCalls.length, 3, 'reasoningEffort mismatch prevented stale warm-up')
+  } finally {
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+    Date.now = realNow
+  }
+})
+
+test('tool-pre/post regressions: raw arg matching (quotes/backslashes/newlines), ask respects downstream deny, block preserves user rejection, downstream errors propagate without double next(), tool {{toolArgs}}, and warmup pause/resume ping', async () => {
+  const h = harness()
+  await apply(h.ctx, baseConfig([
+    {
+      id: 'deny-sql',
+      name: 'Deny SQL drop',
+      enabled: true,
+      action: 'deny',
+      trigger: { kind: 'tool-pre', name: 'bash', match: 'DROP TABLE "users"' },
+      prepare: { kind: 'template', template: 'SQL drop denied' },
+      coalesce: { everySteps: 1 },
+    },
+    {
+      id: 'deny-win',
+      name: 'Deny Windows path',
+      enabled: true,
+      action: 'deny',
+      trigger: { kind: 'tool-pre', name: 'bash', match: 'C:\\Windows' },
+      prepare: { kind: 'template', template: 'Windows path denied' },
+      coalesce: { everySteps: 1 },
+    },
+    {
+      id: 'ask-deploy',
+      name: 'Ask deploy',
+      enabled: true,
+      action: 'ask',
+      trigger: { kind: 'tool-pre', name: 'bash', match: 'deploy' },
+      prepare: { kind: 'template', template: 'Confirm deploy' },
+      coalesce: { everySteps: 1 },
+    },
+    {
+      id: 'block-errors',
+      name: 'Block errors',
+      enabled: true,
+      action: 'block',
+      trigger: { kind: 'tool-post', onlyErrors: true },
+      prepare: { kind: 'template', template: 'Fix the failure and retry' },
+      coalesce: { everySteps: 1 },
+    },
+    {
+      id: 'watch-tool-args',
+      name: 'Watch tool args',
+      enabled: true,
+      action: 'guide',
+      trigger: { kind: 'tool', name: 'bash' },
+      prepare: { kind: 'template', template: 'Called with {{toolArgs}}' },
+      coalesce: { everySteps: 1 },
+    },
+  ]))
+  await settle()
+
+  // Bug 2: match strings containing quotes and backslashes match raw arg values.
+  const d1 = await h.emitToolPre({ agent: h.agent, name: 'bash', callId: 'c-sql', args: { command: 'sqlite3 db \'DROP TABLE "users"\'' } })
+  assert.equal(d1.kind, 'deny')
+  const d2 = await h.emitToolPre({ agent: h.agent, name: 'bash', callId: 'c-win', args: { command: 'dir C:\\Windows\\System32' } })
+  assert.equal(d2.kind, 'deny')
+
+  // Bug 4: ask calls next() and lets a stricter downstream deny win (while keeping ask if downstream allows).
+  let nextCalls = 0
+  const dAskDeny = await h.emitToolPre(
+    { agent: h.agent, name: 'bash', callId: 'c-dep-1', args: { command: 'deploy prod' } },
+    async () => { nextCalls += 1; return { kind: 'deny', reason: 'policy denied' } },
+  )
+  assert.equal(nextCalls, 1)
+  assert.equal(dAskDeny.kind, 'deny')
+  assert.equal(dAskDeny.reason, 'policy denied')
+
+  const dAskAllow = await h.emitToolPre(
+    { agent: h.agent, name: 'bash', callId: 'c-dep-2', args: { command: 'deploy staging' } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(dAskAllow.kind, 'ask')
+
+  // Bug 3: tool-post block does NOT mask user rejection (APPROVAL_REJECTED) or cancellation (APPROVAL_CANCELLED).
+  const rejected = await h.emitToolPost(
+    { agent: h.agent, name: 'bash', callId: 'c-rej' },
+    { isError: true, error: { message: 'the user rejected tool "bash"', info: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' } } },
+  )
+  assert.equal(rejected.kind, 'accept', 'user rejection must not be masked by block rule')
+  const cancelled = await h.emitToolPost(
+    { agent: h.agent, name: 'bash', callId: 'c-can' },
+    { isError: true, error: { message: 'approval cancelled', info: { name: 'ApprovalError', code: 'APPROVAL_CANCELLED' } } },
+  )
+  assert.equal(cancelled.kind, 'accept', 'approval cancellation must not be masked by block rule')
+
+  // Bug 9: downstream hook error propagates cleanly without calling next() a second time.
+  let preNextCount = 0
+  await assert.rejects(
+    () => h.emitToolPre({ agent: h.agent, name: 'read', callId: 'c-err-pre', args: {} }, async () => {
+      preNextCount += 1
+      throw new Error('downstream-pre-boom')
+    }),
+    /downstream-pre-boom/,
+  )
+  assert.equal(preNextCount, 1, 'next() called only once on downstream pre-execute throw')
+
+  let postNextCount = 0
+  await assert.rejects(
+    () => h.emitToolPost({ agent: h.agent, name: 'read', callId: 'c-err-post', args: {} }, { isError: false, content: [] }, async () => {
+      postNextCount += 1
+      throw new Error('downstream-post-boom')
+    }),
+    /downstream-post-boom/,
+  )
+  assert.equal(postNextCount, 1, 'next() called only once on downstream post-execute throw')
+
+  // Bug 7: {{toolArgs}} is populated for the `tool` trigger.
+  h.append('tool/call', { callId: 'tc-args', name: 'bash', arguments: '{"command":"echo hi"}' })
+  await settle()
+  assert.match(h.calls.at(-1).message.content[0].text, /Called with \{"command":"echo hi"\}/)
+})
+
+test('Cache Keep-Warm pause and resume in the same idle stretch does not skip the next ping', async () => {
+  const realSetInterval = globalThis.setInterval
+  const realClearInterval = globalThis.clearInterval
+  const realNow = Date.now
+  let tickFn = null
+  let fakeNow = 1_700_000_000_000
+  globalThis.setInterval = (fn) => { tickFn = fn; return { unref() {} } }
+  globalThis.clearInterval = () => { tickFn = null }
+  Date.now = () => fakeNow
+
+  try {
+    const h = harness()
+    const get = h.ctx.get
+    let pings = 0
+    const llm = {
+      stream: async function* () {
+        pings += 1
+        yield { type: 'text-delta', index: 0, text: 'OK' }
+        yield { type: 'usage', usage: { inputTokens: 50, outputTokens: 2, cacheReadTokens: 80000 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }
+    h.agent.model = { current: () => ({ provider: 'claude', model: 'claude-opus-5-6' }) }
+    h.ctx.get = (name) => (name === 'llm' ? llm : get(name))
+    await apply(h.ctx, baseConfig(packRules('cache-keep-warm')))
+    await settle()
+
+    h.append('turn/start', { turn: 1 })
+    h.emit('llm/stream', { sessionId: h.st.id, provider: 'claude', model: 'claude-opus-5-6', system: 's', messages: [] }, () => {})
+    h.append('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'ok' }] }, usage: { inputTokens: 1000, outputTokens: 50, cacheReadTokens: 80000 }, finishReason: { kind: 'stop' } })
+    h.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await settle()
+
+    // Ping 1 fires at 4 min.
+    fakeNow += 4 * 60_000
+    tickFn()
+    await settle()
+    assert.equal(pings, 1)
+
+    // User pauses and resumes in the same idle stretch -> next ping at +4 min MUST fire (not be skipped as duplicate).
+    await h.command('disable "pack-cache-keep-warm"')
+    await h.command('enable "pack-cache-keep-warm"')
+    await settle()
+    fakeNow += 4 * 60_000
+    tickFn()
+    await settle()
+    assert.equal(pings, 2, 'resumed Cache Keep-Warm fired without skipping a ping')
   } finally {
     globalThis.setInterval = realSetInterval
     globalThis.clearInterval = realClearInterval
