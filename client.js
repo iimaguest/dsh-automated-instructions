@@ -77,15 +77,16 @@ window.__ModuleLoader__.load({
   const { decisions } = state
   const rules = []
   const seen = new Set()
+  const own = (map, key) => (map && Object.hasOwn(map, key) ? map[key] : undefined)
   for (const base of defaults.rules ?? []) {
-    const entry = decisions.byId[base.id]
+    const entry = own(decisions.byId, base.id)
     seen.add(base.id)
     if (entry?.removed) continue
     rules.push(entry ? { ...(entry.rule ?? base), enabled: entry.enabled } : base)
   }
   for (const id of decisions.order) {
     if (seen.has(id)) continue
-    const entry = decisions.byId[id]
+    const entry = own(decisions.byId, id)
     if (entry?.rule && !entry.removed) rules.push({ ...entry.rule, enabled: entry.enabled })
   }
   return {
@@ -96,8 +97,8 @@ window.__ModuleLoader__.load({
       name: rule.name || rule.id,
       enabled: rule.enabled !== false,
       rule,
-      lastDeliveredStep: state.delivered[rule.id] ?? null,
-      deliveries: state.deliveries[rule.id] ?? 0,
+      lastDeliveredStep: own(state.delivered, rule.id) ?? null,
+      deliveries: own(state.deliveries, rule.id) ?? 0,
     })),
   }
 }

@@ -4101,3 +4101,132 @@ test('steer rule firing at turn/end while agent is still running waits for idle,
   await settle()
   assert.equal(h2.calls.length, 1, 'held outbox flushed when next turn started directly')
 })
+
+test('hard gates survive mid-check model/selection, contractBody parses TEXT:/NONE strictly, and explicit aborted turn-reasons rules run model preparers', async () => {
+  // Bug 2: contractBody strict parsing.
+  const { contractBody } = await import('../lib/host/text.js')
+  assert.equal(contractBody('TEXT: NONE'), '', 'TEXT: NONE is silent')
+  assert.equal(contractBody('TEXT: none.'), '', 'TEXT: none. is silent')
+  assert.equal(contractBody('This is a safe read. The match is only in the help text: fine to run.'), '', 'lowercase mid-sentence text: is prose, not a contract')
+  assert.equal(contractBody('None of the tests cover this.\nTEXT: add a test for auth'), 'add a test for auth', 'prose starting with None does not drop a real TEXT: finding')
+  assert.equal(contractBody('NONE'), '', 'whole-reply NONE is silent')
+
+  // Bug 1: model/selection mid-check must NOT abort a running hard gate (deny/ask/block).
+  const h = harness()
+  const get = h.ctx.get
+  let resolveGate
+  const llm = {
+    stream: async function* (opts) {
+      await new Promise((resolve, reject) => {
+        resolveGate = resolve
+        opts.signal?.addEventListener('abort', () => reject(new Error('gate-aborted')), { once: true })
+      })
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'g1', name: 'intervene', arguments: JSON.stringify({ text: 'unsafe bash denied' }) } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+  }
+  h.ctx.get = (name) => (name === 'llm' ? llm : get(name))
+  await apply(h.ctx, baseConfig([
+    {
+      id: 'gate-bash',
+      name: 'Gate bash',
+      enabled: true,
+      action: 'deny',
+      trigger: { kind: 'tool-pre', name: 'bash ' },
+      prepare: { kind: 'detached', prompt: 'Check {{toolArgs}}' },
+      coalesce: { everySteps: 1 },
+    },
+    {
+      id: 'on-abort-check',
+      name: 'Aborted turn check',
+      enabled: true,
+      action: 'observe',
+      trigger: { kind: 'turn-reasons', reasons: ['aborted'] },
+      prepare: { kind: 'detached', prompt: 'Inspect aborted turn' },
+      coalesce: { everySteps: 1 },
+    },
+  ]))
+  await settle()
+
+  const gatePromise = h.emitToolPre({ agent: h.agent, name: 'bash', callId: 'c-ms', args: { command: 'rm -rf /' } })
+  await settle()
+  // Switching models while the deny gate is running must NOT abort the gate.
+  h.append('model/selection', { provider: 'other', model: 'm2' })
+  await settle()
+  resolveGate()
+  const decision = await gatePromise
+  assert.equal(decision.kind, 'deny', 'deny gate survived mid-check model/selection')
+  assert.match(decision.reason, /unsafe bash denied/)
+
+  // Bug 4: an explicit turn-reasons:['aborted'] rule with a model preparer runs when a turn is aborted.
+  let abortCheckRan = false
+  h.ctx.get = (name) => (name === 'llm' ? {
+    stream: async function* () {
+      abortCheckRan = true
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'ab1', name: 'intervene', arguments: JSON.stringify({ text: 'aborted note recorded' }) } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+  } : get(name))
+  h.append('turn/start', { turn: 1 })
+  h.append('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+  await settle()
+  assert.equal(abortCheckRan, true, 'explicit aborted turn-reasons rule ran its model preparer')
+})
+
+test('review silence accepts NONE./**NONE**, contractBody accepts indented/bold TEXT:, and model/selection keeps turn-stopping command checks alive', async () => {
+  const { cleanReviewText } = await import('../lib/host/review.js')
+  const { contractBody } = await import('../lib/host/text.js')
+
+  for (const silent of ['NONE', 'NONE.', '**NONE**', '**NONE.**', 'no_action', 'no_action.', 'TEXT: NONE.']) {
+    assert.equal(cleanReviewText(silent), null, `cleanReviewText treats ${JSON.stringify(silent)} as silent`)
+  }
+  assert.equal(cleanReviewText('Fix the null check.'), 'Fix the null check.')
+
+  assert.equal(contractBody('Preamble.\n  TEXT: indented finding'), 'indented finding')
+  assert.equal(contractBody('Preamble.\n**TEXT:** bold marker finding'), 'bold marker finding')
+  assert.equal(contractBody('Preamble.\n**TEXT: wrapped bold finding**'), 'wrapped bold finding')
+  assert.equal(contractBody('Preamble.\n- **TEXT:** bulleted finding'), 'bulleted finding')
+  assert.equal(contractBody('Preamble.\n  **TEXT:** **NONE.**'), '')
+  assert.equal(contractBody('This is safe. The match is in help text: fine.'), '')
+
+  // model/selection mid-check must NOT abort an in-flight turn-stopping command check.
+  const h = harness()
+  const get = h.ctx.get
+  let resolveCmd
+  let cmdAborted = false
+  const services = {
+    shell: {
+      resolve: (req) => req,
+      execute: async (spec) => ({
+        result: () => new Promise((resolve, reject) => {
+          resolveCmd = resolve
+          spec.signal?.addEventListener('abort', () => { cmdAborted = true; reject(new Error('cmd-aborted')) }, { once: true })
+        }),
+      }),
+    },
+    workingDirectory: { get: () => '/repo' },
+  }
+  h.ctx.get = (name) => services[name] ?? get(name)
+  await apply(h.ctx, baseConfig([{
+    id: 'tests-stop',
+    name: 'Tests on stop',
+    enabled: true,
+    action: 'steer',
+    trigger: { kind: 'turn-stopping', maxPerTurn: 1, afterEdits: true },
+    prepare: { kind: 'command', run: 'npm test', timeoutMs: 5000 },
+    coalesce: { everySteps: 1 },
+  }]))
+  await settle()
+  h.append('turn/start', { turn: 1 })
+  h.append('tool/call', { name: 'edit', callId: 'e1' })
+  h.append('tool/result', { message: { toolCallId: 'e1', content: [] }, meta: { path: '/repo/a.js' } })
+
+  const stopPromise = h.emitTurnStopping({ agent: h.agent, turn: 1 })
+  await settle()
+  h.append('model/selection', { provider: 'other', model: 'm2' })
+  await settle()
+  resolveCmd({ exitCode: 1, signal: null, timedOut: false, timeoutMs: 5000, stdout: { text: '1 failing' }, stderr: { text: '' } })
+  await stopPromise
+  assert.equal(cmdAborted, false, 'model/selection did not abort in-flight turn-stopping command check')
+  assert.ok(h.calls.some((c) => c.message.content[0].text.includes('exited with code 1')), 'command failure still steered the turn')
+})

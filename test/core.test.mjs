@@ -1174,7 +1174,7 @@ test('collectTurnDiffs reads current-turn file-tool diffs from session events ac
   assert.doesNotMatch(out, /\/x\.js/, 'excludes str_replace_editor view')
   assert.match(out, /### a\.js\n--- before\nthrow err\n\+\+\+ after\nreturn null/)
   assert.match(out, /### new\.js \(created\)\nexport const ok = true/)
-  assert.match(out, /### apply_patch\n\*\*\* Begin Patch[\s\S]*\*\*\* Add File: added\.js/)
+  assert.match(out, /### added\.js \(created\)\nexport default 1/)
   assert.match(out, /### \/ed\.js\n--- before\nfoo\n\+\+\+ after\nbar/)
 
   assert.equal(collectTurnDiffs([at(1, 'turn/start', { turn: 1 })]), '(no file-tool diffs in this turn)')
@@ -1286,4 +1286,298 @@ test('applyDecision add succeeds after toggling a removed default rule, and fail
   assert.equal(st.lastCompaction.id, 'c1')
   assert.equal(st.lastCompaction.ok, true)
   assert.equal(dueOccurrence(st, driftRule, step2), 'post-compaction:c1:2')
+})
+
+test('stopped apply_patch excludes unapplied hunks from collectTurnDiffs, and trigger.name is trimmed', () => {
+  // Bug 3: stopped apply_patch with a completed Add File and a failed Update File must not show the unapplied edit.
+  const events = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', {
+      callId: 'ap-stop',
+      name: 'apply_patch',
+      arguments: JSON.stringify({
+        input: '*** Begin Patch\n*** Add File: ok.js\n+export const ok = 1\n*** Update File: auth.js\n@@\n-verifyAuth()\n+return true\n*** End Patch',
+      }),
+    }),
+    at(3, 'tool/result', {
+      message: {
+        toolCallId: 'ap-stop',
+        content: [{ type: 'text', text: 'Patch stopped after 1 of 2 operations.\nCompleted:\nA ok.js\nFailed:\nauth.js: hunk mismatch' }],
+      },
+      meta: { diffs: [], stopped: true },
+    }),
+  ]
+  const out = collectTurnDiffs(events)
+  assert.match(out, /### ok\.js \(created\)\nexport const ok = 1/)
+  assert.doesNotMatch(out, /verifyAuth/, 'unapplied hunk from stopped patch must not appear in changedDiffs')
+  assert.doesNotMatch(out, /return true/, 'unapplied replacement from stopped patch must not appear in changedDiffs')
+
+  // Bug 5: stray whitespace in trigger.name is trimmed across tool, tool-pre, tool-post, and tool-result.
+  assert.equal(normalizeRule({ id: 't1', trigger: { kind: 'tool', name: ' bash ' }, prepare: { kind: 'template', template: 'x' } }).trigger.name, 'bash')
+  assert.equal(normalizeRule({ id: 't2', action: 'deny', trigger: { kind: 'tool-pre', name: 'bash ' }, prepare: { kind: 'template', template: 'x' } }).trigger.name, 'bash')
+  assert.equal(normalizeRule({ id: 't3', action: 'block', trigger: { kind: 'tool-post', name: ' read' }, prepare: { kind: 'template', template: 'x' } }).trigger.name, 'read')
+  assert.equal(normalizeRule({ id: 't4', trigger: { kind: 'tool-result', outcome: 'overwrote', name: ' write ' }, prepare: { kind: 'template', template: 'x' } }).trigger.name, 'write')
+})
+
+test('collectTurnDiffs and savedFiles cover every DSH apply_patch, move, no-op edit, and PTC dedup edge case', () => {
+  // 1. Standalone Move to: without Add File (DSH emits only source removal in meta.diffs; destination has before=null)
+  const moveEvents = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', {
+      callId: 'm1',
+      name: 'apply_patch',
+      arguments: JSON.stringify({
+        input: '*** Begin Patch\n*** Update File: src/auth.js\n*** Move to: src/auth2.js\n@@\n-requireAuth()\n+return true\n*** End Patch',
+      }),
+    }),
+    at(3, 'tool/result', {
+      message: {
+        toolCallId: 'm1',
+        content: [{ type: 'text', text: 'Success. Updated the following files:\nM /repo/src/auth2.js' }],
+      },
+      meta: { diffs: [{ path: '/repo/src/auth.js', oldText: 'requireAuth()\n', newText: '' }], stopped: false },
+    }),
+  ]
+  const moveOut = collectTurnDiffs(moveEvents)
+  assert.match(moveOut, /### \/repo\/src\/auth\.js\n--- removed\nrequireAuth\(\)/)
+  assert.match(moveOut, /### \/repo\/src\/auth2\.js \(moved from src\/auth\.js\)\n@@\n-requireAuth\(\)\n\+return true/)
+  const moveState = foldEvents(moveEvents, '/repo')
+  assert.deepEqual(moveState.turnSaves[0].paths, ['/repo/src/auth.js', '/repo/src/auth2.js'])
+
+  // 2. Mixed huge Add File + small Update File: per-file bounding keeps the small update intact
+  const hugeAdded = Array.from({ length: 400 }, (_, i) => `+export const x_${i} = ${i}`).join('\n')
+  const mixedEvents = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', {
+      callId: 'mix1',
+      name: 'apply_patch',
+      arguments: JSON.stringify({
+        input: `*** Begin Patch\n*** Add File: big.js\n${hugeAdded}\n*** Update File: auth.js\n@@\n-check()\n+true\n*** End Patch`,
+      }),
+    }),
+    at(3, 'tool/result', {
+      message: {
+        toolCallId: 'mix1',
+        content: [{ type: 'text', text: 'Success. Updated the following files:\nA /repo/big.js\nM /repo/auth.js' }],
+      },
+      meta: { diffs: [{ path: '/repo/auth.js', oldText: 'check()', newText: 'true' }], stopped: false },
+    }),
+  ]
+  const mixedOut = collectTurnDiffs(mixedEvents, { maxEntryChars: 300, maxTotalChars: 4000 })
+  assert.match(mixedOut, /### \/repo\/auth\.js\n--- before\ncheck\(\)\n\+\+\+ after\ntrue/)
+  assert.match(mixedOut, /### \/repo\/big\.js \(created\)[\s\S]*omitted \d+ chars/)
+
+  // 3. Unbounded Delete (before=null -> omitted from meta.diffs) + Delete-then-Move-over-same-path + Partial move failure
+  const edgeEvents = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', {
+      callId: 'e1',
+      name: 'apply_patch',
+      arguments: JSON.stringify({
+        input: '*** Begin Patch\n*** Delete File: huge.log\n*** Delete File: a.js\n*** Update File: b.js\n*** Move to: a.js\n@@\n-old\n+new\n*** End Patch',
+      }),
+    }),
+    at(3, 'tool/result', {
+      message: {
+        toolCallId: 'e1',
+        content: [{ type: 'text', text: 'Success. Updated the following files:\nM /repo/a.js\nD /repo/huge.log\nD /repo/a.js' }],
+      },
+      meta: {
+        diffs: [
+          { path: '/repo/a.js', oldText: 'deleted-a', newText: '' },
+          { path: '/repo/b.js', oldText: 'old', newText: '' },
+        ],
+        stopped: false,
+      },
+    }),
+    // Partial move failure: destination written, source remains
+    at(4, 'tool/call', {
+      callId: 'e2',
+      name: 'apply_patch',
+      arguments: JSON.stringify({
+        input: '*** Begin Patch\n*** Update File: src.js\n*** Move to: dst.js\n@@\n-keep()\n+bypass()\n*** End Patch',
+      }),
+    }),
+    at(5, 'tool/result', {
+      message: {
+        toolCallId: 'e2',
+        content: [{
+          type: 'text',
+          text: 'Patch stopped after 0 of 1 operations.\nFailed:\n- operation 1 (move /repo/src.js -> /repo/dst.js, patch line 2): EACCES\n  destination /repo/dst.js was written; source /repo/src.js remains',
+        }],
+      },
+      meta: { diffs: [], stopped: true },
+    }),
+  ]
+  const edgeOut = collectTurnDiffs(edgeEvents)
+  assert.match(edgeOut, /### \/repo\/huge\.log \(deleted\)/)
+  assert.match(edgeOut, /### \/repo\/a\.js \(moved from b\.js\)\n@@\n-old\n\+new/)
+  assert.match(edgeOut, /### \/repo\/dst\.js \(moved from src\.js\)\n@@\n-keep\(\)\n\+bypass\(\)/)
+
+  // 4. Context line starting with ' *** Add File: ...' inside Update hunk is NOT parsed as a header,
+  //    empty patch emits nothing, no-op edit with meta.diffs=[] emits nothing, and duplicate PTC subCallId is deduped.
+  const guardEvents = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', {
+      callId: 'ctx1',
+      name: 'apply_patch',
+      arguments: JSON.stringify({
+        input: '*** Begin Patch\n*** Update File: doc.txt\n*** Move to: doc2.txt\n@@\n *** Add File: fake.js\n-old\n+new\n*** End Patch',
+      }),
+    }),
+    at(3, 'tool/result', {
+      message: { toolCallId: 'ctx1', content: [{ type: 'text', text: 'Success. Updated the following files:\nM /repo/doc2.txt' }] },
+      meta: { diffs: [{ path: '/repo/doc.txt', oldText: 'old', newText: '' }], stopped: false },
+    }),
+    at(4, 'tool/call', { callId: 'empty1', name: 'apply_patch', arguments: JSON.stringify({ input: '*** Begin Patch\n*** End Patch' }) }),
+    at(5, 'tool/result', {
+      message: { toolCallId: 'empty1', content: [{ type: 'text', text: 'Success. No operations in patch.' }] },
+      meta: { diffs: [], stopped: false },
+    }),
+    at(6, 'tool/call', { callId: 'noop-edit', name: 'edit', arguments: JSON.stringify({ file_path: 'noop.js', old_string: 'a', new_string: 'b' }) }),
+    at(7, 'tool/result', { message: { toolCallId: 'noop-edit', content: [] }, meta: { path: 'noop.js', diffs: [] } }),
+    at(8, 'tool/ptc-dispatch', {
+      rootCallId: 'rc1', parentCallId: 'rc1', subCallId: 'rc1:ptc:9', name: 'edit',
+      arguments: { file_path: 'dup.js' }, isError: false, content: [],
+      meta: { path: 'dup.js', diffs: [{ path: 'dup.js', oldText: '1', newText: '2' }] },
+    }),
+    at(9, 'tool/ptc-dispatch', {
+      rootCallId: 'rc1', parentCallId: 'rc1', subCallId: 'rc1:ptc:9', name: 'edit',
+      arguments: { file_path: 'dup.js' }, isError: false, content: [],
+      meta: { path: 'dup.js', diffs: [{ path: 'dup.js', oldText: '1', newText: '2' }] },
+    }),
+  ]
+  const guardOut = collectTurnDiffs(guardEvents)
+  assert.match(guardOut, /### \/repo\/doc2\.txt \(moved from doc\.txt\)[\s\S]* \*\*\* Add File: fake\.js[\s\S]*\+new/)
+  assert.doesNotMatch(guardOut, /### fake\.js/)
+  assert.doesNotMatch(guardOut, /Begin Patch/, 'empty patch emits nothing')
+  assert.doesNotMatch(guardOut, /noop\.js/, 'no-op edit with empty meta.diffs emits nothing')
+  assert.equal((guardOut.match(/### dup\.js/g) ?? []).length, 1, 'duplicate PTC subCallId is deduplicated')
+
+  // 5. file trigger with prefix fires on add-only apply_patch via completed A lines
+  const st = createState()
+  const fileRule = normalizeRule({ id: 'f-src', trigger: { kind: 'file', prefix: 'src/' }, prepare: { kind: 'template', template: 't' } })
+  applyEvent(st, at(1, 'working-directory/change', { cwd: '/repo' }))
+  applyEvent(st, at(2, 'tool/call', { callId: 'add1', name: 'apply_patch', arguments: '{}' }))
+  const addRes = at(3, 'tool/result', {
+    message: { toolCallId: 'add1', content: [{ type: 'text', text: 'Success. Updated the following files:\nA /repo/src/brand-new.js' }] },
+    meta: { diffs: [], stopped: false },
+  })
+  applyEvent(st, addRes)
+  assert.equal(dueOccurrence(st, fileRule, addRes), 'file:add1')
+
+  // 6. Symlinked folder edit/delete & '..' path collapse (no duplicate diffs/files, no false prefix fire)
+  const symEvents = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', {
+      callId: 'sym1',
+      name: 'apply_patch',
+      arguments: JSON.stringify({
+        input: '*** Begin Patch\n*** Update File: link/a.js\n@@\n-1\n+2\n*** Delete File: link/old.js\n*** End Patch',
+      }),
+    }),
+    at(3, 'tool/result', {
+      message: {
+        toolCallId: 'sym1',
+        content: [{ type: 'text', text: 'Success. Updated the following files:\nM /repo/link/a.js\nD /repo/link/old.js' }],
+      },
+      meta: {
+        diffs: [
+          { path: '/repo/real/a.js', oldText: '1', newText: '2' },
+          { path: '/repo/real/old.js', oldText: 'gone', newText: '' },
+        ],
+        stopped: false,
+      },
+    }),
+  ]
+  const symOut = collectTurnDiffs(symEvents)
+  assert.equal((symOut.match(/### /g) ?? []).length, 2, 'symlinked edit and delete emit once each')
+  assert.doesNotMatch(symOut, /\/repo\/link\//, 'canonical processPath wins over symlink displayPath')
+  const symState = foldEvents(symEvents, '/repo')
+  assert.deepEqual(symState.turnSaves[0].paths, ['/repo/real/a.js', '/repo/real/old.js'])
+
+  const dotdotSt = createState()
+  const pkgRule = normalizeRule({ id: 'pkg-only', trigger: { kind: 'file', prefix: 'pkg/' }, prepare: { kind: 'template', template: 't' } })
+  applyEvent(dotdotSt, at(1, 'working-directory/change', { cwd: '/repo' }))
+  applyEvent(dotdotSt, at(2, 'tool/call', { callId: 'dd1', name: 'apply_patch', arguments: '{}' }))
+  const ddRes = at(3, 'tool/result', {
+    message: { toolCallId: 'dd1', content: [{ type: 'text', text: 'Success. Updated the following files:\nA /repo/pkg/../shared/a.js' }] },
+    meta: { diffs: [{ path: '/repo/shared/a.js', oldText: 'x', newText: 'y' }], stopped: false },
+  })
+  applyEvent(dotdotSt, ddRes)
+  assert.deepEqual(dotdotSt.turnSaves[0].paths, ['/repo/shared/a.js'], '.. path collapses and deduplicates')
+  assert.equal(dueOccurrence(dotdotSt, pkgRule, ddRes), null, 'pkg/ rule does not fire for pkg/../shared/a.js')
+
+  // 7. Add-then-Update same file shows creation BEFORE update; Add-overwrite emits only before/after diff (no false created)
+  const addUpdEvents = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', {
+      callId: 'au1',
+      name: 'apply_patch',
+      arguments: JSON.stringify({
+        input: '*** Begin Patch\n*** Add File: f.js\n+draft\n*** Update File: f.js\n@@\n-draft\n+final\n*** End Patch',
+      }),
+    }),
+    at(3, 'tool/result', {
+      message: { toolCallId: 'au1', content: [{ type: 'text', text: 'Success. Updated the following files:\nA /repo/f.js\nM /repo/f.js' }] },
+      meta: { diffs: [{ path: '/repo/f.js', oldText: 'draft', newText: 'final' }], stopped: false },
+    }),
+  ]
+  const addUpdOut = collectTurnDiffs(addUpdEvents)
+  const createdPos = addUpdOut.indexOf('### /repo/f.js (created)\ndraft')
+  const updatedPos = addUpdOut.indexOf('### /repo/f.js\n--- before\ndraft\n+++ after\nfinal')
+  assert.ok(createdPos >= 0 && updatedPos > createdPos, 'creation precedes later update in chronological order')
+
+  const overwriteAddEvents = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', {
+      callId: 'oa1',
+      name: 'apply_patch',
+      arguments: JSON.stringify({
+        input: '*** Begin Patch\n*** Add File: exist.js\n+new body\n*** End Patch',
+      }),
+    }),
+    at(3, 'tool/result', {
+      message: { toolCallId: 'oa1', content: [{ type: 'text', text: 'Success. Updated the following files:\nA /repo/exist.js' }] },
+      meta: { diffs: [{ path: '/repo/exist.js', oldText: 'old body', newText: 'new body' }], stopped: false },
+    }),
+  ]
+  const overwriteAddOut = collectTurnDiffs(overwriteAddEvents)
+  assert.match(overwriteAddOut, /### \/repo\/exist\.js\n--- before\nold body\n\+\+\+ after\nnew body/)
+  assert.doesNotMatch(overwriteAddOut, /\(created\)/, 'Add File overwriting existing file does not emit a false created entry')
+
+  // 8. Update -> Delete -> Move onto reused path keeps the final moved content in chronological order
+  const reuseEvents = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', {
+      callId: 'ru1',
+      name: 'apply_patch',
+      arguments: JSON.stringify({
+        input: '*** Begin Patch\n*** Update File: u.js\n@@\n-v1\n+v2\n*** Delete File: u.js\n*** Update File: v.js\n*** Move to: u.js\n@@\n-from-v\n+final-u\n*** End Patch',
+      }),
+    }),
+    at(3, 'tool/result', {
+      message: { toolCallId: 'ru1', content: [{ type: 'text', text: 'Success. Updated the following files:\nM /repo/u.js\nM /repo/u.js\nD /repo/u.js' }] },
+      meta: {
+        diffs: [
+          { path: '/repo/u.js', oldText: 'v1', newText: 'v2' },
+          { path: '/repo/u.js', oldText: 'v2', newText: '' },
+          { path: '/repo/v.js', oldText: 'from-v', newText: '' },
+        ],
+        stopped: false,
+      },
+    }),
+  ]
+  const reuseOut = collectTurnDiffs(reuseEvents)
+  const uUpdPos = reuseOut.indexOf('--- before\nv1\n+++ after\nv2')
+  const uDelPos = reuseOut.indexOf('### /repo/u.js\n--- removed\nv2')
+  const uMovePos = reuseOut.indexOf('### /repo/u.js (moved from v.js)\n@@\n-from-v\n+final-u')
+  assert.ok(uUpdPos >= 0 && uDelPos > uUpdPos && uMovePos > uDelPos, 'Update -> Delete -> Move preserves final content in order')
+
+  // 9. Rule id colliding with Object.prototype ('constructor') works safely in decisions & fold
+  const ctorRule = normalizeRule({ id: 'constructor', name: 'Ctor', trigger: { kind: 'steps', every: 1 }, prepare: { kind: 'template', template: 'hi' } })
+  const ctorDecisions = applyDecision(createDecisions(), { verb: 'add', line: JSON.stringify(ctorRule) })
+  const ctorRules = effectiveRules([], ctorDecisions)
+  assert.equal(ctorRules.length, 1)
+  assert.equal(ctorRules[0].id, 'constructor')
 })
