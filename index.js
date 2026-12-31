@@ -287,6 +287,11 @@ export async function apply(ctx, rawConfig) {
     if (!record || record.skipped || payload?.signal?.aborted) return
     if (record.seedPromise) await record.seedPromise
     if (sessions.get(record.id) !== record || record.skipped || !record.hasTurnStoppingRules || payload?.signal?.aborted) return
+    // Flush any step-end reminder already waiting in the outbox; if a reminder
+    // landed in nextStep since step/start, DSH will continue this turn rather
+    // than closing, so save closing checks (e.g. maxPerTurn: 1) until actual close.
+    if (record.outbox.length > 0) host.flushOutbox(record)
+    if (record.injectedSinceStepStart) return
     const turn = payload?.turn ?? record.state.currentTurn ?? (record.state.turns + 1)
     const isHeavyVerifier = (rule) => rule.trigger.afterEdits === true || rule.prepare.kind === 'spawn' || rule.prepare.kind === 'fork'
     const rulesSnapshot = [...record.rules].toSorted((a, b) => Number(isHeavyVerifier(a)) - Number(isHeavyVerifier(b)))
@@ -294,6 +299,8 @@ export async function apply(ctx, rawConfig) {
     let continued = false
     for (const snapRule of rulesSnapshot) {
       if (payload?.signal?.aborted) break
+      if (record.outbox.length > 0) host.flushOutbox(record)
+      if (record.injectedSinceStepStart) break
       const rule = host.ruleOf(record, snapRule.id)
       if (!rule || !rule.enabled || rule.trigger.kind !== 'turn-stopping') continue
       // If an earlier continuation check (e.g. Keep Going) already steered the turn

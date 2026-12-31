@@ -1580,4 +1580,75 @@ test('collectTurnDiffs and savedFiles cover every DSH apply_patch, move, no-op e
   const ctorRules = effectiveRules([], ctorDecisions)
   assert.equal(ctorRules.length, 1)
   assert.equal(ctorRules[0].id, 'constructor')
+
+  // 10. Add File: index.js + Update File: src/index.js must not let index.js steal src/index.js's diff
+  const suffixEvents = [
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', {
+      callId: 'suf1',
+      name: 'apply_patch',
+      arguments: JSON.stringify({
+        input: '*** Begin Patch\n*** Add File: index.js\n+export const root = true\n*** Update File: src/index.js\n@@\n-const v = 1\n+const v = 2\n*** End Patch',
+      }),
+    }),
+    at(3, 'tool/result', {
+      message: { toolCallId: 'suf1', content: [{ type: 'text', text: 'Success. Updated the following files:\nA /repo/index.js\nM /repo/src/index.js' }] },
+      meta: { diffs: [{ path: '/repo/src/index.js', oldText: 'const v = 1', newText: 'const v = 2' }], stopped: false },
+    }),
+  ]
+  const suffixOut = collectTurnDiffs(suffixEvents)
+  assert.match(suffixOut, /### \/repo\/index\.js \(created\)\nexport const root = true/)
+  assert.equal((suffixOut.match(/### \/repo\/src\/index\.js/g) ?? []).length, 1, 'src/index.js emitted once, not duplicated')
+
+  // 11. normalizeRule and foldSessionState produce lossless plain JSON (no undefined-valued own keys for DSH snapshotJsonValue)
+  function assertLosslessJson(value, path = '$') {
+    if (value === null || typeof value === 'boolean' || typeof value === 'string') return
+    if (typeof value === 'number') {
+      assert.ok(Number.isFinite(value) && !Object.is(value, -0), `${path} must be finite non-negative-zero number`)
+      return
+    }
+    assert.equal(typeof value, 'object', `${path} must be JSON-serializable, got ${typeof value}`)
+    if (Array.isArray(value)) {
+      value.forEach((item, i) => assertLosslessJson(item, `${path}[${i}]`))
+      return
+    }
+    for (const [k, v] of Object.entries(value)) {
+      assert.notEqual(v, undefined, `${path}.${k} must not be an own undefined property`)
+      assertLosslessJson(v, `${path}.${k}`)
+    }
+  }
+  const plainRule = normalizeRule({ id: 'r-json', trigger: { kind: 'steps', every: 2 }, prepare: { kind: 'template', template: 'hi' } })
+  assert.equal(Object.hasOwn(plainRule, 'wrapper'), false, 'omitted wrapper is not an own undefined key')
+  let foldState = createSessionState()
+  foldState = foldSessionState(foldState, at(1, 'command/run', { name: 'automated', commandId: 'cmd1', args: `add ${JSON.stringify(plainRule)}` }))
+  foldState = foldSessionState(foldState, at(2, 'command/done', { commandId: 'cmd1', kind: 'success' }))
+  assertLosslessJson(foldState)
+
+  // 12. Sticky max-tokens turn/end does NOT re-trigger when a later step finished with normal 'stop'
+  const mtRule = normalizeRule({ id: 'mt', trigger: { kind: 'turn-reasons', reasons: ['max-tokens'] }, prepare: { kind: 'template', template: 'cont' } })
+  const mtDoneState = createState()
+  applyEvent(mtDoneState, at(1, 'turn/start', { turn: 1 }))
+  applyEvent(mtDoneState, at(2, 'assistant/message', { message: { content: [{ type: 'text', text: 'part 1' }] }, finishReason: { kind: 'max-tokens' } }))
+  applyEvent(mtDoneState, at(3, 'assistant/message', { message: { content: [{ type: 'text', text: 'part 2 done' }] }, finishReason: { kind: 'stop' } }))
+  const stickyEnd = at(4, 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
+  applyEvent(mtDoneState, stickyEnd)
+  assert.equal(dueOccurrence(mtDoneState, mtRule, stickyEnd), null, 'completed reply after earlier max-tokens does not fire continuation')
+
+  const mtTruncState = createState()
+  applyEvent(mtTruncState, at(1, 'turn/start', { turn: 1 }))
+  applyEvent(mtTruncState, at(2, 'assistant/message', { message: { content: [{ type: 'text', text: 'cut off' }] }, finishReason: { kind: 'max-tokens' } }))
+  const truncEnd = at(3, 'turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
+  applyEvent(mtTruncState, truncEnd)
+  assert.equal(dueOccurrence(mtTruncState, mtRule, truncEnd), 'turn:1:max-tokens', 'actually truncated final reply still fires')
+
+  // 13. truncateBody and collectTurnDiffs never split UTF-16 surrogate pairs (emoji)
+  const emojiAtCut = `${'a'.repeat(999)}🚀${'b'.repeat(900)}🚀${'c'.repeat(499)}`
+  const trunc = truncateBody(emojiAtCut)
+  assert.equal(trunc.text.isWellFormed(), true, 'truncateBody produces well-formed UTF-16 with no lone surrogates')
+  const emojiDiff = collectTurnDiffs([
+    at(1, 'turn/start', { turn: 1 }),
+    at(2, 'tool/call', { callId: 'w-emoji', name: 'write', arguments: JSON.stringify({ file_path: 'e.txt', content: '🚀'.repeat(400) }) }),
+    at(3, 'tool/result', { message: { toolCallId: 'w-emoji', content: [] }, meta: { operation: 'create', path: 'e.txt', diffs: [] } }),
+  ], { maxEntryChars: 151 })
+  assert.equal(emojiDiff.isWellFormed(), true, 'clipDiffText produces well-formed UTF-16 with no lone surrogates')
 })

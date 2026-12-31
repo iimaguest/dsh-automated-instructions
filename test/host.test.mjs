@@ -1156,7 +1156,7 @@ test('compact action drains at earliest safe boundary: idle compactNow after tur
   await h.emitPreStep({ agent: h.agent, signal: new AbortController().signal }, () => {}); await settle()
   assert.equal(compactCalls.length, 2)
   assert.equal(compactCalls[1].kind, 'compactIfNeeded')
-  assert.equal(compactCalls[1].trigger, 'context-overflow')
+  assert.equal(compactCalls[1].trigger, 'pressure')
   assert.equal(h.calls.length, 0)
 
   // Starting a new turn before a queued compaction runs drops the stale job (never compacts across a pause).
@@ -4229,4 +4229,179 @@ test('review silence accepts NONE./**NONE**, contractBody accepts indented/bold 
   await stopPromise
   assert.equal(cmdAborted, false, 'model/selection did not abort in-flight turn-stopping command check')
   assert.ok(h.calls.some((c) => c.message.content[0].text.includes('exited with code 1')), 'command failure still steered the turn')
+})
+
+test('named subagents increment past DUPLICATE_AGENT_NAME, honor timeout/Stop via dispose(), closing checks wait for pending reminders, mid-turn compact spares unread tool output, and prune rules do not self-cancel', async () => {
+  // 1) Named subagent reviewer runs repeatedly across calls and retries past pre-existing DUPLICATE_AGENT_NAME
+  const h1 = harness()
+  const get1 = h1.ctx.get
+  const claimed = new Set(['rev-gate-2']) // simulate resumed session catalog already having -2
+  const seenNames = []
+  let disposeCount = 0
+  let hangNext = false
+  const subagents1 = {
+    startActivation: async (spec) => {
+      if (spec.name && claimed.has(spec.name)) {
+        const err = new Error(`duplicate name ${spec.name}`)
+        err.code = 'DUPLICATE_AGENT_NAME'
+        throw err
+      }
+      if (spec.name) claimed.add(spec.name)
+      seenNames.push(spec.name)
+      const childAgent = {
+        id: spec.childId,
+        session: { id: spec.childId },
+        ctx: { tools: { getAll: () => [{ name: 'read' }], restrict: () => () => {}, guard: () => () => {} } },
+      }
+      if (hangNext) {
+        return {
+          childId: spec.childId,
+          agent: childAgent,
+          result: new Promise(() => {}), // never settles on its own
+          dispose: async () => { disposeCount += 1 },
+        }
+      }
+      return {
+        childId: spec.childId,
+        agent: childAgent,
+        result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'TEXT: blocked by named reviewer' }] }),
+        dispose: async () => { disposeCount += 1 },
+      }
+    },
+  }
+  h1.ctx.get = (name) => (name === 'subagents' ? subagents1 : get1(name))
+  await apply(h1.ctx, baseConfig([
+    {
+      id: 'deny-named',
+      name: 'Deny named',
+      enabled: true,
+      action: 'deny',
+      trigger: { kind: 'tool-pre', name: 'bash' },
+      prepare: { kind: 'spawn', name: 'rev-gate', tools: 'readonly', timeoutMs: 1000, prompt: 'Check {{toolArgs}}' },
+      coalesce: { everySteps: 1 },
+    },
+  ]))
+  await settle()
+
+  const d1 = await h1.emitToolPre({ agent: h1.agent, name: 'bash', callId: 'b1', args: { command: 'rm a' } })
+  const d2 = await h1.emitToolPre({ agent: h1.agent, name: 'bash', callId: 'b2', args: { command: 'rm b' } })
+  const d3 = await h1.emitToolPre({ agent: h1.agent, name: 'bash', callId: 'b3', args: { command: 'rm c' } })
+  assert.equal(d1.kind, 'deny')
+  assert.equal(d2.kind, 'deny', 'second call blocked instead of failing on duplicate name')
+  assert.equal(d3.kind, 'deny', 'third call blocked')
+  assert.deepEqual(seenNames, ['rev-gate', 'rev-gate-3', 'rev-gate-4'], 'auto-increments and skips pre-existing catalog name')
+
+  // 2) Timeout immediately calls activation.dispose() and stops waiting
+  hangNext = true
+  const beforeDispose = disposeCount
+  const t0 = Date.now()
+  await h1.emitToolPre({ agent: h1.agent, name: 'bash', callId: 'b4', args: { command: 'slow' } })
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed < 2500, `timed-out reviewer returned promptly (${elapsed}ms)`)
+  assert.equal(disposeCount, beforeDispose + 1, 'timeout triggered activation.dispose()')
+
+  // 3) External Stop signal immediately cancels subagent via dispose()
+  const stopCtrl = new AbortController()
+  const t1 = Date.now()
+  setTimeout(() => stopCtrl.abort(new Error('user-stop')), 25)
+  const stopPromise = h1.emitToolPre({ agent: h1.agent, name: 'bash', callId: 'b5', args: { command: 'stop' }, signal: stopCtrl.signal })
+  await stopPromise
+  assert.ok(Date.now() - t1 < 1000, 'Stop signal cancelled hanging reviewer immediately')
+  assert.equal(disposeCount, beforeDispose + 2, 'Stop signal triggered activation.dispose()')
+
+  // 4) Closing check (maxPerTurn: 1) yields when a step-end reminder lands on the same step
+  const h2 = harness()
+  await apply(h2.ctx, baseConfig([
+    { id: 'step-note', name: 'Step note', enabled: true, action: 'guide', trigger: { kind: 'steps', every: 1 }, prepare: { kind: 'template', template: 'keep checking' }, coalesce: { everySteps: 1 } },
+    { id: 'close-once', name: 'Close once', enabled: true, action: 'steer', trigger: { kind: 'turn-stopping', maxPerTurn: 1, afterEdits: true }, prepare: { kind: 'template', template: 'final closing check' }, coalesce: { everySteps: 1 } },
+  ]))
+  await settle()
+  h2.append('turn/start', { turn: 1 })
+  h2.append('step/start', { turn: 1, step: 1 })
+  h2.append('tool/call', { name: 'edit', callId: 'ed1' })
+  h2.append('tool/result', { message: { toolCallId: 'ed1', content: [] }, meta: { path: '/repo/a.js' } })
+  // step/end queues 'step-note' into outbox synchronously, right before DSH calls turn-stopping
+  h2.append('step/end', { turn: 1, step: 1 })
+  await h2.emitTurnStopping({ agent: h2.agent, turn: 1 })
+  await settle()
+  assert.ok(h2.calls.some((c) => c.message.content[0].text.includes('keep checking')), 'step-end reminder was flushed')
+  assert.ok(!h2.calls.some((c) => c.message.content[0].text.includes('final closing check')), 'closing check deferred because reminder continues the turn')
+
+  // Disable step-note for step 2; step 2 finishes cleanly with no reminder -> closing check runs now!
+  await h2.command('disable step-note')
+  h2.append('step/start', { turn: 1, step: 2 })
+  h2.append('step/end', { turn: 1, step: 2 })
+  await h2.emitTurnStopping({ agent: h2.agent, turn: 1 })
+  await settle()
+  assert.ok(h2.calls.some((c) => c.message.content[0].text.includes('final closing check')), 'closing check runs when the turn actually closes')
+
+  // 5) Mid-turn compact uses compactRegion over answered prefix only and spares unread tool output
+  const h3 = harness()
+  const get3 = h3.ctx.get
+  const regionCalls = []
+  let overflowCalled = false
+  const compaction3 = {
+    compactNow: async () => ({ shadowedSeqs: [1], shadowedTokenCount: 100 }),
+    compactRegion: async (start, end) => {
+      regionCalls.push({ start, end })
+      return { shadowedSeqs: [start], shadowedTokenCount: 100 }
+    },
+    compactIfNeeded: async (_a, trigger) => {
+      if (trigger === 'context-overflow') overflowCalled = true
+      return { shadowedSeqs: [1], shadowedTokenCount: 100 }
+    },
+  }
+  h3.ctx.get = (name) => (name === 'compaction' ? compaction3 : get3(name))
+  await apply(h3.ctx, baseConfig([
+    { id: 'mid-compact', name: 'Mid compact', enabled: true, action: 'compact', trigger: { kind: 'steps', every: 1 }, prepare: { kind: 'template', template: 'compact' }, coalesce: { everySteps: 1 } },
+  ]))
+  await settle()
+  h3.agent.status = 'running'
+  h3.append('turn/start', { turn: 1 })
+  const u1 = h3.append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'read big file' }] })
+  const a1 = h3.append('assistant/message', { message: { content: [{ type: 'tool-call', id: 'r1', name: 'read' }] } })
+  const tr1 = h3.append('tool/result', { message: { toolCallId: 'r1', content: [{ type: 'text', text: '600 lines' }] } })
+  h3.st.surface = { nodes: [u1.seq, a1.seq, tr1.seq] }
+  h3.append('step/end', { turn: 1, step: 1 }); await settle()
+  await h3.emitPreStep({ agent: h3.agent, signal: new AbortController().signal }, () => {}); await settle()
+  assert.equal(overflowCalled, false, 'mid-turn compact never invokes context-overflow pruner')
+  assert.equal(regionCalls.length, 0, 'unread step 1 tool output is left untouched when no earlier answered history exists')
+
+  // Step 2 adds a second unread tool result -> step 1 (u1..tr1) is now answered and compacted, step 2 (a2..tr2) stays intact!
+  const a2 = h3.append('assistant/message', { message: { content: [{ type: 'tool-call', id: 'r2', name: 'read' }] } })
+  const tr2 = h3.append('tool/result', { message: { toolCallId: 'r2', content: [{ type: 'text', text: '600 unread lines' }] } })
+  h3.st.surface = { nodes: [u1.seq, a1.seq, tr1.seq, a2.seq, tr2.seq] }
+  h3.append('step/end', { turn: 1, step: 2 }); await settle()
+  await h3.emitPreStep({ agent: h3.agent, signal: new AbortController().signal }, () => {}); await settle()
+  assert.deepEqual(regionCalls, [{ start: u1.seq, end: tr1.seq }], 'compacts only answered prefix, sparing unread step 2 tool result')
+
+  // 6) Custom model-backed prune rules do not self-cancel on back-to-back compaction/prune events
+  const h4 = harness()
+  const get4 = h4.ctx.get
+  let resolvePruneCheck
+  let pruneAborted = false
+  const llm4 = {
+    stream: async function* (opts) {
+      await new Promise((resolve, reject) => {
+        resolvePruneCheck = resolve
+        opts.signal?.addEventListener('abort', () => { pruneAborted = true; reject(new Error('prune-aborted')) }, { once: true })
+      })
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'p1', name: 'intervene', arguments: JSON.stringify({ text: 'pruned output note' }) } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+  }
+  h4.ctx.get = (name) => (name === 'llm' ? llm4 : get4(name))
+  await apply(h4.ctx, baseConfig([
+    { id: 'on-prune', name: 'On prune', enabled: true, action: 'guide', trigger: { kind: 'prune' }, prepare: { kind: 'detached', prompt: 'Inspect prune' }, coalesce: { everySteps: 1 } },
+  ]))
+  await settle()
+  h4.append('compaction/prune', { shadowedSeqs: [1], shadowedTokenCount: 2000 })
+  await settle()
+  // Second prune event in the same sweep must NOT abort the running detached prune rule!
+  h4.append('compaction/prune', { shadowedSeqs: [2], shadowedTokenCount: 2000 })
+  await settle()
+  resolvePruneCheck()
+  await settle()
+  assert.equal(pruneAborted, false, 'second compaction/prune did not abort running detached prune check')
+  assert.ok(h4.calls.some((c) => c.message.content[0].text.includes('pruned output note')), 'prune check delivered its finding')
 })
